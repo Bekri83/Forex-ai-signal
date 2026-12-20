@@ -17,14 +17,18 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.10.0"
 
 app = FastAPI(
     title="FOREX AI SIGNALS",
     version=APP_VERSION
 )
 
-TIMEFRAMES = ["MN1", "W1", "D1", "H4", "H1", "M15", "M5"]
+# --------------------------------------------------
+# TIMEFRAMES
+# --------------------------------------------------
+
+TIMEFRAMES = ["W1", "D1", "H4", "H1", "M15", "M5"]
 
 TIMEFRAME_MINUTES = {
     "M5": 5,
@@ -32,9 +36,22 @@ TIMEFRAME_MINUTES = {
     "H1": 60,
     "H4": 240,
     "D1": 1440,
-    "W1": 10080,
-    "MN1": 43200
+    "W1": 10080
 }
+
+# عدد الشموع المطلوبة للتحليل
+TIMEFRAME_CANDLE_COUNTS = {
+    "W1": 50,
+    "D1": 50,
+    "H4": 50,
+    "H1": 50,
+    "M15": 20,
+    "M5": 20
+}
+
+# أقصى عمر مسموح لآخر شمعة مغلقة
+# مضاعف مدة الإطار الزمني
+MAX_CANDLE_AGE_MULTIPLIER = 2
 
 REAL_VARIABLES = [
     "EXN_API_KEY",
@@ -49,6 +66,7 @@ PRACTICE_VARIABLES = [
     "EXN_DEMO_ACCOUNT_ID",
     "EXN_DEMO_DISCOVERY_BASE_URL"
 ]
+
 
 # --------------------------------------------------
 # SETTINGS
@@ -69,7 +87,8 @@ SETTINGS = {
         "CHOCH",
         "ORDER_BLOCK",
         "FVG",
-        "RETEST"
+        "RETEST",
+        "DAILY_LAST_CANDLES"
     ],
 
     "strategies": {
@@ -81,11 +100,22 @@ SETTINGS = {
 
         "TREND": {
             "enabled": True,
-            "method": "EMA20_EMA50_MULTI_TIMEFRAME",
+            "method": "EMA_MULTI_TIMEFRAME",
             "timeframes": TIMEFRAMES,
             "entry_confirmation": ["M15", "M5"],
             "minimum_aligned_timeframes": 4
         }
+    },
+
+    "candle_analysis": {
+        "W1": 50,
+        "D1": 50,
+        "H4": 50,
+        "H1": 50,
+        "M15": 20,
+        "M5": 20,
+        "recent_closed_candles": 5,
+        "daily_closed_candles": 5
     },
 
     "basket": {
@@ -142,24 +172,19 @@ CONNECTIONS = {
     }
 }
 
-# الفاصل بين طلبات الإطارات
 TIMEFRAME_SCAN_DELAY = 3
 
-# مدة إيقاف الطلبات عند تجاوز حدود Exness
 RATE_LIMIT_UNTIL = 0
 
-# تخزين بيانات الشموع
 CANDLE_CACHE = {}
 
-# مدة الاحتفاظ بالبيانات المخزنة حسب الإطار
 CANDLE_CACHE_TTL = {
     "M5": 30,
     "M15": 60,
     "H1": 300,
     "H4": 900,
     "D1": 1800,
-    "W1": 3600,
-    "MN1": 7200
+    "W1": 3600
 }
 
 
@@ -495,6 +520,147 @@ async def get_instrument_conditions(kind, symbol):
 
 
 # --------------------------------------------------
+# CANDLE TIME HELPERS
+# --------------------------------------------------
+
+def parse_candle_time(value):
+
+    if isinstance(value, (int, float)):
+        timestamp = float(value)
+
+        if timestamp > 100000000000:
+            timestamp /= 1000
+
+        return datetime.fromtimestamp(
+            timestamp,
+            tz=timezone.utc
+        )
+
+    if not isinstance(value, str):
+        raise ValueError("Invalid candle time")
+
+    text = value.strip()
+
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+
+    result = datetime.fromisoformat(text)
+
+    if result.tzinfo is None:
+        result = result.replace(
+            tzinfo=timezone.utc
+        )
+
+    return result.astimezone(timezone.utc)
+
+
+def candle_is_closed(candle, timeframe, now=None):
+
+    if now is None:
+        now = datetime.now(timezone.utc)
+
+    candle_time = parse_candle_time(
+        candle["time"]
+    )
+
+    duration = timedelta(
+        minutes=TIMEFRAME_MINUTES[timeframe]
+    )
+
+    return candle_time + duration <= now
+
+
+def closed_candles(candles, timeframe):
+
+    now = datetime.now(timezone.utc)
+
+    ordered = sorted(
+        candles,
+        key=lambda x: parse_candle_time(x["time"])
+    )
+
+    return [
+        candle for candle in ordered
+        if candle_is_closed(
+            candle,
+            timeframe,
+            now
+        )
+    ]
+
+
+def validate_candle_freshness(candles, timeframe):
+
+    if not candles:
+        return {
+            "valid": False,
+            "reason": "No candles received"
+        }
+
+    try:
+        ordered = sorted(
+            candles,
+            key=lambda x: parse_candle_time(x["time"])
+        )
+
+        closed = closed_candles(
+            ordered,
+            timeframe
+        )
+
+        if not closed:
+            return {
+                "valid": False,
+                "reason": "No fully closed candles available"
+            }
+
+        latest_time = parse_candle_time(
+            closed[-1]["time"]
+        )
+
+        now = datetime.now(timezone.utc)
+
+        age_seconds = (
+            now - latest_time
+        ).total_seconds()
+
+        timeframe_seconds = (
+            TIMEFRAME_MINUTES[timeframe] * 60
+        )
+
+        max_age = (
+            timeframe_seconds
+            * MAX_CANDLE_AGE_MULTIPLIER
+        )
+
+        if age_seconds > max_age:
+            return {
+                "valid": False,
+                "reason": (
+                    "Stale market data. "
+                    f"Last closed candle age: "
+                    f"{int(age_seconds)} seconds."
+                ),
+                "last_candle_time": latest_time.isoformat(),
+                "age_seconds": int(age_seconds),
+                "maximum_age_seconds": int(max_age)
+            }
+
+        return {
+            "valid": True,
+            "last_candle_time": latest_time.isoformat(),
+            "age_seconds": int(age_seconds),
+            "maximum_age_seconds": int(max_age)
+        }
+
+    except Exception as error:
+        return {
+            "valid": False,
+            "reason": f"Invalid candle timestamp: {error}"
+        }
+
+
+# --------------------------------------------------
 # MARKET DATA WITH CANDLE CACHE
 # --------------------------------------------------
 
@@ -517,11 +683,15 @@ async def get_candles(
     ):
         raise RuntimeError("Invalid symbol")
 
+    # نطلب شموعًا إضافية حتى نحصل على العدد المطلوب
+    # بعد استبعاد الشمعة التي لم تغلق بعد.
+    request_count = count + 2
+
     cache_key = (
         kind,
         symbol,
         timeframe,
-        count
+        request_count
     )
 
     now = time.time()
@@ -551,7 +721,8 @@ async def get_candles(
     await connect_account(kind)
 
     minutes = TIMEFRAME_MINUTES[timeframe]
-    period = minutes * count * 2
+
+    period = minutes * request_count * 3
 
     start = (
         datetime.now(timezone.utc)
@@ -562,7 +733,7 @@ async def get_candles(
         "instrument": symbol,
         "timeframe": timeframe,
         "from": start,
-        "count": count,
+        "count": request_count,
         "price_type": "bid"
     })
 
@@ -592,6 +763,93 @@ async def get_candles(
 
 
 # --------------------------------------------------
+# CANDLE MOMENTUM ANALYSIS
+# --------------------------------------------------
+
+def analyze_last_candles(candles, timeframe, number=5):
+
+    closed = closed_candles(
+        candles,
+        timeframe
+    )
+
+    recent = closed[-number:]
+
+    if len(recent) < number:
+        return {
+            "status": "INSUFFICIENT_DATA",
+            "reason": (
+                f"Need {number} closed candles; "
+                f"received {len(recent)}"
+            ),
+            "candles_analyzed": len(recent)
+        }
+
+    bullish = 0
+    bearish = 0
+    doji = 0
+
+    candle_details = []
+
+    for candle in recent:
+
+        o = float(candle["open"])
+        h = float(candle["high"])
+        l = float(candle["low"])
+        c = float(candle["close"])
+
+        body = abs(c - o)
+        full_range = max(h - l, 0)
+
+        if c > o:
+            direction = "BUY"
+            bullish += 1
+
+        elif c < o:
+            direction = "SELL"
+            bearish += 1
+
+        else:
+            direction = "DOJI"
+            doji += 1
+
+        body_percent = (
+            body / full_range * 100
+            if full_range > 0
+            else 0
+        )
+
+        candle_details.append({
+            "time": candle["time"],
+            "direction": direction,
+            "open": o,
+            "high": h,
+            "low": l,
+            "close": c,
+            "body_percent": round(body_percent, 2)
+        })
+
+    if bullish > bearish:
+        momentum = "BUY"
+
+    elif bearish > bullish:
+        momentum = "SELL"
+
+    else:
+        momentum = "NEUTRAL"
+
+    return {
+        "status": "SUCCESS",
+        "candles_analyzed": len(recent),
+        "bullish_candles": bullish,
+        "bearish_candles": bearish,
+        "doji_candles": doji,
+        "momentum": momentum,
+        "candles": candle_details
+    }
+
+
+# --------------------------------------------------
 # ORIGINAL SMC ENGINE - PRESERVED
 # --------------------------------------------------
 
@@ -607,7 +865,7 @@ def analyze_smc(candles):
     try:
         candles = sorted(
             candles,
-            key=lambda x: x["time"]
+            key=lambda x: parse_candle_time(x["time"])
         )
 
         last = candles[-1]
@@ -751,7 +1009,7 @@ def analyze_smc(candles):
 
 
 # --------------------------------------------------
-# TREND ENGINE
+# EMA
 # --------------------------------------------------
 
 def calculate_ema(values, period):
@@ -772,74 +1030,190 @@ def calculate_ema(values, period):
     return ema
 
 
-def analyze_trend_timeframe(candles):
+# --------------------------------------------------
+# TREND ANALYSIS
+# --------------------------------------------------
 
-    if len(candles) < 55:
-        return {
-            "trend": "UNKNOWN",
-            "reason": "Not enough candles"
-        }
+def analyze_trend_timeframe(candles, timeframe):
+
+    required = TIMEFRAME_CANDLE_COUNTS[timeframe]
 
     try:
-        candles = sorted(
+        closed = closed_candles(
             candles,
-            key=lambda x: x["time"]
+            timeframe
         )
+
+        if len(closed) < required:
+            return {
+                "trend": "UNKNOWN",
+                "status": "FAILED",
+                "reason": (
+                    f"Need {required} closed candles; "
+                    f"received {len(closed)}"
+                )
+            }
+
+        selected = closed[-required:]
+
+        freshness = validate_candle_freshness(
+            selected,
+            timeframe
+        )
+
+        if not freshness["valid"]:
+            return {
+                "trend": "UNKNOWN",
+                "status": "FAILED",
+                "reason": freshness["reason"],
+                "freshness": freshness
+            }
 
         closes = [
             float(c["close"])
-            for c in candles
+            for c in selected
         ]
 
-        ema20 = calculate_ema(closes, 20)
-        ema50 = calculate_ema(closes, 50)
+        if timeframe in ("M15", "M5"):
+
+            fast_period = 9
+            slow_period = 20
+
+        else:
+
+            fast_period = 20
+            slow_period = 50
+
+        fast_ema = calculate_ema(
+            closes,
+            fast_period
+        )
+
+        slow_ema = calculate_ema(
+            closes,
+            slow_period
+        )
 
         last_close = closes[-1]
 
-        if ema20 is None or ema50 is None:
+        if fast_ema is None or slow_ema is None:
             return {
                 "trend": "UNKNOWN",
+                "status": "FAILED",
                 "reason": "EMA calculation unavailable"
             }
 
         if (
-            last_close > ema20
-            and ema20 > ema50
+            last_close > fast_ema
+            and fast_ema > slow_ema
         ):
             trend = "BUY"
 
         elif (
-            last_close < ema20
-            and ema20 < ema50
+            last_close < fast_ema
+            and fast_ema < slow_ema
         ):
             trend = "SELL"
 
         else:
             trend = "NEUTRAL"
 
+        recent_analysis = analyze_last_candles(
+            selected,
+            timeframe,
+            5
+        )
+
         return {
             "trend": trend,
+            "status": "SUCCESS",
             "close": last_close,
-            "ema20": round(ema20, 8),
-            "ema50": round(ema50, 8),
-            "last_candle_time": candles[-1]["time"]
+            "ema_fast": round(fast_ema, 8),
+            "ema_slow": round(slow_ema, 8),
+            "ema_fast_period": fast_period,
+            "ema_slow_period": slow_period,
+            "candles_count": len(selected),
+            "last_candle_time": selected[-1]["time"],
+            "freshness": freshness,
+            "last_five_candles": recent_analysis
         }
 
-    except (
-        KeyError,
-        TypeError,
-        ValueError
-    ) as error:
+    except Exception as error:
 
         return {
             "trend": "UNKNOWN",
+            "status": "FAILED",
             "reason": str(error)
         }
 
 
 # --------------------------------------------------
+# DAILY CHART ANALYSIS
+# --------------------------------------------------
+
+async def analyze_daily_chart(symbol):
+
+    candles = await get_candles(
+        "DEMO",
+        symbol,
+        "D1",
+        50
+    )
+
+    closed = closed_candles(
+        candles,
+        "D1"
+    )
+
+    if len(closed) < 50:
+        return {
+            "status": "FAILED",
+            "signal": "WAIT",
+            "reason": (
+                f"Need 50 closed daily candles; "
+                f"received {len(closed)}"
+            )
+        }
+
+    selected = closed[-50:]
+
+    freshness = validate_candle_freshness(
+        selected,
+        "D1"
+    )
+
+    if not freshness["valid"]:
+        return {
+            "status": "FAILED",
+            "signal": "WAIT",
+            "reason": freshness["reason"],
+            "freshness": freshness
+        }
+
+    trend = analyze_trend_timeframe(
+        selected,
+        "D1"
+    )
+
+    recent = analyze_last_candles(
+        selected,
+        "D1",
+        5
+    )
+
+    return {
+        "status": "SUCCESS",
+        "timeframe": "D1",
+        "candles_used_for_trend": 50,
+        "trend": trend,
+        "last_five_daily_candles": recent,
+        "last_closed_candle_time": selected[-1]["time"],
+        "freshness": freshness
+    }
+
+
+# --------------------------------------------------
 # SEQUENTIAL MULTI-TIMEFRAME ANALYSIS
-# ONE TIMEFRAME EVERY 3 SECONDS
 # --------------------------------------------------
 
 async def analyze_multi_timeframe_trend(symbol):
@@ -858,23 +1232,21 @@ async def analyze_multi_timeframe_trend(symbol):
             )
 
         try:
+            count = TIMEFRAME_CANDLE_COUNTS[tf]
+
             candles = await get_candles(
                 "DEMO",
                 symbol,
                 tf,
-                100
+                count
             )
 
             analysis = analyze_trend_timeframe(
-                candles
+                candles,
+                tf
             )
 
-            results[tf] = {
-                **analysis,
-                "status": "SUCCESS",
-                "candles_count": len(candles),
-                "scan_interval_seconds": 3
-            }
+            results[tf] = analysis
 
         except Exception as error:
 
@@ -935,8 +1307,8 @@ async def analyze_multi_timeframe_trend(symbol):
     if successful_frames < len(TIMEFRAMES):
 
         reason = (
-            "Incomplete timeframe analysis. "
-            "Waiting for all seven timeframes."
+            "Incomplete or stale timeframe data. "
+            "Waiting for all six timeframes."
         )
 
     elif (
@@ -966,32 +1338,21 @@ async def analyze_multi_timeframe_trend(symbol):
     return {
         "signal": signal,
         "reason": reason,
-
         "scan_started": scan_started,
-
         "scan_completed": datetime.now(
             timezone.utc
         ).isoformat(),
-
-        "scan_interval_seconds": 3,
-
+        "scan_interval_seconds": TIMEFRAME_SCAN_DELAY,
         "scan_order": TIMEFRAMES,
-
         "successful_timeframes": successful_frames,
-
         "total_timeframes": len(TIMEFRAMES),
-
         "buy_timeframes": buy_count,
-
         "sell_timeframes": sell_count,
-
         "minimum_required": minimum,
-
         "entry_confirmation": {
             "M15": m15,
             "M5": m5
         },
-
         "timeframes": results
     }
 
@@ -1287,14 +1648,20 @@ async def practice_candles_endpoint(
 ):
 
     try:
-        if count < 30 or count > 500:
+        if count < 5 or count > 500:
             raise HTTPException(
                 status_code=400,
-                detail="Count must be between 30 and 500"
+                detail="Count must be between 5 and 500"
             )
 
         symbol = symbol.upper()
         timeframe = timeframe.upper()
+
+        if timeframe not in TIMEFRAME_MINUTES:
+            raise HTTPException(
+                status_code=400,
+                detail="Unsupported timeframe"
+            )
 
         account = await connect_account("DEMO")
 
@@ -1332,7 +1699,7 @@ async def practice_candles_endpoint(
 
 
 # --------------------------------------------------
-# ORIGINAL REAL ANALYSIS ENDPOINTS
+# REAL CANDLE ENDPOINT
 # --------------------------------------------------
 
 @app.get("/candles/{symbol}")
@@ -1343,10 +1710,10 @@ async def candles_endpoint(
 ):
 
     try:
-        if count < 30 or count > 500:
+        if count < 5 or count > 500:
             raise HTTPException(
                 status_code=400,
-                detail="Count must be between 30 and 500"
+                detail="Count must be between 5 and 500"
             )
 
         symbol = symbol.upper()
@@ -1381,6 +1748,10 @@ async def candles_endpoint(
             "error": str(error)
         }
 
+
+# --------------------------------------------------
+# REAL SMC ANALYSIS
+# --------------------------------------------------
 
 @app.get("/analyze/{symbol}")
 async def analyze_endpoint(
@@ -1475,6 +1846,48 @@ async def practice_analyze_endpoint(
 
 
 # --------------------------------------------------
+# DAILY CHART ENDPOINT
+# --------------------------------------------------
+
+@app.get("/practice/daily/{symbol}")
+async def practice_daily_endpoint(symbol: str):
+
+    try:
+        symbol = symbol.upper()
+
+        account = await connect_account("DEMO")
+
+        if account.get("is_demo") is not True:
+            raise RuntimeError(
+                "Account verification failed"
+            )
+
+        daily = await analyze_daily_chart(symbol)
+
+        return {
+            "application": "FOREX AI SIGNALS",
+            "version": APP_VERSION,
+            "symbol": symbol,
+            "account": "PRACTICE",
+            "account_verified": True,
+            "daily_analysis": daily,
+            "execution": False,
+            "mode": "DRY_RUN"
+        }
+
+    except Exception as error:
+
+        return {
+            "symbol": symbol.upper(),
+            "account": "PRACTICE",
+            "status": "FAILED",
+            "signal": "WAIT",
+            "execution": False,
+            "error": str(error)
+        }
+
+
+# --------------------------------------------------
 # INDEPENDENT TREND ENDPOINT
 # --------------------------------------------------
 
@@ -1534,18 +1947,17 @@ async def practice_strategy_endpoint(symbol: str):
                 "Account verification failed"
             )
 
-        # تحليل الاتجاه بالتتابع
         trend = await analyze_multi_timeframe_trend(
             symbol
         )
 
-        # تحليل SMC بصورة مستقلة
-        # يستفيد من ذاكرة M5 إذا كانت البيانات مخزنة
+        daily = await analyze_daily_chart(symbol)
+
         smc_candles = await get_candles(
             "DEMO",
             symbol,
             "M5",
-            100
+            20
         )
 
         smc = analyze_smc(smc_candles)
@@ -1561,29 +1973,22 @@ async def practice_strategy_endpoint(symbol: str):
             "symbol": symbol,
             "account": "PRACTICE",
             "account_verified": True,
-
             "final_signal": combined,
-
             "trend_strategy": trend,
-
+            "daily_chart": daily,
             "smc_strategy": smc,
-
             "smc_is_mandatory": False,
-
             "lot_sequence": get_lot_sequence(),
-
             "basket_settings": SETTINGS["basket"],
-
             "profit_protection_settings": (
                 SETTINGS["profit_protection"]
             ),
-
             "execution": False,
             "mode": "DRY_RUN",
-
             "message": (
                 "Trend strategy works independently. "
-                "SMC is preserved as a separate confirmation system. "
+                "Daily chart and recent closed candles are analyzed. "
+                "SMC remains an independent confirmation system. "
                 "No trading order was sent."
             )
         }
