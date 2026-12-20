@@ -1,340 +1,229 @@
-
-import base64
-import hashlib
-import json
 import os
 import re
+import json
 import time
-from datetime import datetime, timezone
+import base64
+import hashlib
 from urllib.parse import urlsplit
 
 import httpx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import FastAPI
 
 app = FastAPI(
     title="FOREX AI SIGNALS",
-    version="1.2.0",
-    description="Exness Read Only - Signal System"
+    version="1.3.0"
 )
 
 TIMEFRAMES = ["MN1", "W1", "D1", "H4", "H1", "M15", "M5"]
 
-MARKETS = {
-    "gold": ["XAUUSD"],
-    "forex": "ALL_PAIRS"
+SETTINGS = {
+    "markets": {
+        "gold": ["XAUUSD"],
+        "forex": "ALL_PAIRS"
+    },
+    "timeframes": TIMEFRAMES,
+    "analysis": [
+        "SMC", "LIQUIDITY", "BOS", "CHOCH",
+        "ORDER_BLOCK", "FVG", "RETEST"
+    ],
+    "news_filter": {
+        "impact": "HIGH",
+        "before_minutes": 15,
+        "after_minutes": 15
+    },
+    "execution": False
 }
 
-SYMBOL_RE = re.compile(r"^[A-Z0-9._]{3,20}$")
-
-# ─────────────── حماية التطبيق ───────────────
-
-def require_token(x_api_token: str | None = Header(default=None)):
-    expected = os.environ.get("API_TOKEN")
-
-    if expected:
-        if not x_api_token or not __import__("hmac").compare_digest(
-            x_api_token, expected
-        ):
-            raise HTTPException(status_code=401, detail="Unauthorized")
+access_point_cache = None
 
 
-# ─────────────── إعداد Exness ───────────────
-
-def exness_configured():
-    required = [
-        "EXN_API_KEY",
-        "EXN_PRIVATE_KEY",
-        "EXN_ACCOUNT_ID"
-    ]
-    return all(os.environ.get(k) for k in required)
+def required_env(name):
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise ValueError(f"Missing environment variable: {name}")
+    return value
 
 
-def b64url(raw: bytes) -> str:
+def b64url(raw):
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def base_url(value: str) -> str:
-    parsed = urlsplit(value.strip())
+def load_signing_key(value):
+    value = value.strip()
 
-    if (
-        parsed.scheme != "https"
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.path not in ("", "/")
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError("Invalid Exness HTTPS host")
-
-    return f"https://{parsed.netloc}"
-
-
-# ─────────────── تحميل المفتاح ───────────────
-
-_key_cache = {}
-
-
-def load_private_key():
-
-    if "key" in _key_cache:
-        return _key_cache["key"]
-
-    raw = os.environ["EXN_PRIVATE_KEY"].strip()
-
-    if raw.startswith("-----BEGIN PRIVATE KEY-----"):
-
+    if value.startswith("-----BEGIN PRIVATE KEY-----"):
         key = serialization.load_pem_private_key(
-            raw.replace("\\n", "\n").encode(),
+            value.encode(),
             password=None
         )
-
         if not isinstance(key, Ed25519PrivateKey):
-            raise ValueError("Expected Ed25519 private key")
+            raise ValueError("Private key must be Ed25519")
+        return key
 
-    else:
+    if not re.fullmatch(r"[0-9a-fA-F]{128}", value):
+        raise ValueError("Private key must contain 128 hex characters")
 
-        if not re.fullmatch(r"[0-9a-fA-F]{128}", raw):
-            raise ValueError("Expected 128 hexadecimal characters")
+    raw = bytes.fromhex(value)
+    key = Ed25519PrivateKey.from_private_bytes(raw[:32])
 
-        data = bytes.fromhex(raw)
+    public = key.public_key().public_bytes(
+        serialization.Encoding.Raw,
+        serialization.PublicFormat.Raw
+    )
 
-        # Exness: first 32 bytes are seed,
-        # next 32 bytes are public key.
+    if public != raw[32:]:
+        raise ValueError("Private key validation failed")
 
-        key = Ed25519PrivateKey.from_private_bytes(data[:32])
-
-        public = key.public_key().public_bytes(
-            serialization.Encoding.Raw,
-            serialization.PublicFormat.Raw
-        )
-
-        if public != data[32:]:
-            raise ValueError("Private key public half mismatch")
-
-    _key_cache["key"] = key
     return key
 
 
-# ─────────────── توقيع طلبات GET ───────────────
+def base_url(value):
+    url = urlsplit(value)
 
-def signed_headers(path_with_query: str):
+    if (
+        url.scheme != "https"
+        or not url.hostname
+        or url.username
+        or url.password
+        or url.path not in ("", "/")
+        or url.query
+        or url.fragment
+    ):
+        raise ValueError("Invalid HTTPS host")
 
-    api_key = os.environ["EXN_API_KEY"]
+    return f"https://{url.netloc}"
+
+
+def signed_headers(api_key, key, path):
     timestamp = int(time.time() * 1000)
 
-    payload = {
-        "api_key": api_key,
-        "idempotency_key": "",
-        "timestamp": timestamp,
-        "sign_version": 1,
-        "method": "GET",
-        "path": path_with_query,
-        "body_hash": b64url(hashlib.sha256(b"").digest())
-    }
-
-    payload_bytes = json.dumps(
-        payload,
+    payload = json.dumps(
+        {
+            "api_key": api_key,
+            "idempotency_key": "",
+            "timestamp": timestamp,
+            "sign_version": 1,
+            "method": "GET",
+            "path": path,
+            "body_hash": b64url(hashlib.sha256(b"").digest())
+        },
         separators=(",", ":"),
         ensure_ascii=False
     ).encode("utf-8")
-
-    signature = load_private_key().sign(payload_bytes)
 
     return {
         "EXN-API-KEY": api_key,
         "EXN-IDEMPOTENCY-KEY": "",
         "EXN-TIMESTAMP": str(timestamp),
         "EXN-SIGN-VERSION": "1",
-        "EXN-DATA": b64url(payload_bytes),
-        "EXN-SIGN": b64url(signature),
-        "Accept": "application/json",
-        "User-Agent": "FOREX-AI-SIGNALS/1.2"
+        "EXN-DATA": b64url(payload),
+        "EXN-SIGN": b64url(key.sign(payload))
     }
 
 
-# ─────────────── طلب GET آمن ───────────────
+async def exness_get(host, path, api_key, key):
+    headers = signed_headers(api_key, key, path)
 
-async def exness_get(host: str, path: str):
-
-    try:
-
-        headers = signed_headers(path)
-
-        async with httpx.AsyncClient(
-            timeout=15,
-            follow_redirects=False
-        ) as client:
-
-            response = await client.get(
-                host + path,
-                headers=headers
-            )
-
-    except HTTPException:
-        raise
-
-    except Exception:
-        raise HTTPException(
-            status_code=502,
-            detail="Cannot connect to Exness"
+    async with httpx.AsyncClient(
+        timeout=15,
+        follow_redirects=False
+    ) as client:
+        response = await client.get(
+            host + path,
+            headers=headers
         )
 
     if response.status_code != 200:
-
-        try:
-            error = response.json()
-        except ValueError:
-            error = {}
-
-        code = error.get("code", "UNKNOWN") if isinstance(error, dict) else "UNKNOWN"
-
-        raise HTTPException(
-            status_code=502,
-            detail={
-                "message": "Exness request failed",
-                "http_status": response.status_code,
-                "code": code
-            }
+        raise ValueError(
+            f"Exness request failed: HTTP {response.status_code}"
         )
 
-    try:
-        return response.json()
-    except ValueError:
-        raise HTTPException(
-            status_code=502,
-            detail="Invalid Exness response"
-        )
+    return response.json()
 
 
-# ─────────────── اكتشاف Access Point ───────────────
+async def connect_exness():
+    global access_point_cache
 
-_access_cache = {
-    "host": None,
-    "time": 0
-}
-
-
-async def discover_access_point():
-
-    if (
-        _access_cache["host"]
-        and time.time() - _access_cache["time"] < 3600
-    ):
-        return _access_cache["host"]
-
-    account_id = os.environ["EXN_ACCOUNT_ID"].strip()
-
-    if not re.fullmatch(r"[1-9][0-9]*", account_id):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid account ID"
-        )
-
-    gateway = os.environ.get(
-        "EXN_DISCOVERY_BASE_URL",
-        "https://api.exness.com"
+    api_key = required_env("EXN_API_KEY")
+    account_id = required_env("EXN_ACCOUNT_ID")
+    private_key = load_signing_key(
+        required_env("EXN_PRIVATE_KEY")
     )
 
-    try:
-        gateway = base_url(gateway)
-    except ValueError:
-        raise HTTPException(
-            status_code=500,
-            detail="Invalid discovery host"
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", account_id):
+        raise ValueError("Invalid account ID")
+
+    if int(account_id) > 18446744073709551615:
+        raise ValueError("Account ID is out of range")
+
+    if not access_point_cache:
+        gateway = base_url(
+            required_env("EXN_DISCOVERY_BASE_URL")
         )
 
-    path = (
-        "/v1/trading/access-point"
-        f"?account_id={account_id}"
+        discovery_path = (
+            f"/v1/trading/access-point?account_id={account_id}"
+        )
+
+        discovery = await exness_get(
+            gateway,
+            discovery_path,
+            api_key,
+            private_key
+        )
+
+        access_point = discovery.get("access_point")
+
+        if not isinstance(access_point, str) or not access_point:
+            raise ValueError("Access Point missing in response")
+
+        access_point_cache = base_url(access_point)
+
+    account_path = (
+        f"/v1/configuration/accounts/{account_id}/account"
     )
 
-    discovery = await exness_get(gateway, path)
-
-    access_point_value = discovery.get("access_point")
-
-    if not isinstance(access_point_value, str):
-        raise HTTPException(
-            status_code=502,
-            detail="Access Point missing from discovery"
-        )
-
-    try:
-        access_point = base_url(access_point_value)
-    except ValueError:
-        raise HTTPException(
-            status_code=502,
-            detail="Invalid Access Point returned by Exness"
-        )
-
-    _access_cache.update({
-        "host": access_point,
-        "time": time.time()
-    })
-
-    return access_point
-
-
-# ─────────────── بيانات الحساب ───────────────
-
-_account_cache = {
-    "time": 0,
-    "data": None
-}
-
-
-async def get_account():
-
-    if (
-        _account_cache["data"] is not None
-        and time.time() - _account_cache["time"] < 30
-    ):
-        return _account_cache["data"]
-
-    account_id = os.environ["EXN_ACCOUNT_ID"].strip()
-
-    host = await discover_access_point()
-
-    path = (
-        f"/v1/configuration/accounts/"
-        f"{account_id}/account"
+    account = await exness_get(
+        access_point_cache,
+        account_path,
+        api_key,
+        private_key
     )
-
-    account = await exness_get(host, path)
-
-    _account_cache.update({
-        "time": time.time(),
-        "data": account
-    })
 
     return account
 
 
-# ─────────────── واجهات التطبيق ───────────────
-
-@app.api_route("/", methods=["GET", "HEAD"])
-def home():
-
+@app.get("/")
+async def home():
     return {
         "application": "FOREX AI SIGNALS",
         "server": "ONLINE",
         "broker": "EXNESS",
         "permission": "READ_ONLY",
         "trading": False,
-        "version": "1.2.0"
+        "version": "1.3.0"
     }
 
 
 @app.get("/health")
-def health():
+async def health():
+    configured = all([
+        os.getenv("EXN_API_KEY"),
+        os.getenv("EXN_PRIVATE_KEY"),
+        os.getenv("EXN_ACCOUNT_ID"),
+        os.getenv("EXN_DISCOVERY_BASE_URL")
+    ])
 
     return {
         "status": "OK",
-        "server_time": datetime.now(timezone.utc).isoformat(),
+        "server_time": time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ",
+            time.gmtime()
+        ),
         "exness_credentials": (
-            "SET" if exness_configured() else "MISSING"
+            "CONFIGURED" if configured else "MISSING"
         ),
         "market_data": "NOT_CONNECTED",
         "trading": False
@@ -342,71 +231,42 @@ def health():
 
 
 @app.get("/settings")
-def settings():
-
-    return {
-        "markets": MARKETS,
-        "timeframes": TIMEFRAMES,
-        "analysis": [
-            "SMC",
-            "LIQUIDITY",
-            "BOS",
-            "CHOCH",
-            "ORDER_BLOCK",
-            "FVG",
-            "RETEST"
-        ],
-        "news_filter": {
-            "impact": "HIGH",
-            "before_minutes": 15,
-            "after_minutes": 15
-        },
-        "execution": False
-    }
+async def settings():
+    return SETTINGS
 
 
-@app.get("/broker", dependencies=[Depends(require_token)])
+@app.get("/broker")
 async def broker():
-
-    if not exness_configured():
+    try:
+        account = await connect_exness()
 
         return {
             "broker": "EXNESS",
-            "connection": "NOT_CONFIGURED"
+            "connection": "CONNECTED",
+            "permission": "READ_ONLY",
+            "trading": False,
+            "account": account
         }
 
-    account = await get_account()
-
-    return {
-        "broker": "EXNESS",
-        "connection": "CONNECTED",
-        "permission": "READ_ONLY",
-        "currency": account.get("currency"),
-        "leverage": account.get("leverage"),
-        "trading": False
-    }
+    except Exception as error:
+        return {
+            "broker": "EXNESS",
+            "connection": "FAILED",
+            "trading": False,
+            "error": str(error)
+        }
 
 
-@app.get("/signal/{symbol}", dependencies=[Depends(require_token)])
-def get_signal(symbol: str):
-
+@app.get("/signal/{symbol}")
+async def signal(symbol: str):
     symbol = symbol.upper()
 
-    if not SYMBOL_RE.fullmatch(symbol):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid symbol"
-        )
+    if not re.fullmatch(r"[A-Z0-9._-]{3,20}", symbol):
+        return {"error": "Invalid symbol"}
 
     return {
         "symbol": symbol,
         "signal": "WAIT",
-        "entry": None,
-        "stop_loss": None,
-        "TP1": None,
-        "TP2": None,
-        "TP3": None,
-        "timeframes": TIMEFRAMES,
-        "reason": "Market candles and SMC engine not connected",
-        "generated_at": datetime.now(timezone.utc).isoformat()
+        "reason": "Verified market data and analysis engine are not connected",
+        "trading": False
     }
