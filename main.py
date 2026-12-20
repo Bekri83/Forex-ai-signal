@@ -7,7 +7,7 @@ import hashlib
 import time
 
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlencode
+from urllib.parse import urlencode, quote
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -16,9 +16,11 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 
+APP_VERSION = "1.7.0"
+
 app = FastAPI(
     title="FOREX AI SIGNALS",
-    version="1.6.1"
+    version=APP_VERSION
 )
 
 TIMEFRAMES = ["MN1", "W1", "D1", "H4", "H1", "M15", "M5"]
@@ -66,7 +68,7 @@ SETTINGS = {
         "practice_balance": 1000,
         "risk_percent": 1,
         "risk_amount": 10,
-        "lot_calculation": "REQUIRES_INSTRUMENT_SPECIFICATIONS"
+        "lot_calculation": "WAITING_FOR_VERIFIED_TICK_VALUE"
     },
     "news_filter": {
         "impact": "HIGH",
@@ -199,7 +201,7 @@ def signed_headers(api_key, private_key, path):
         "EXN-DATA": b64url(payload_bytes),
         "EXN-SIGN": b64url(signature),
         "Accept": "application/json",
-        "User-Agent": "FOREX-AI-SIGNALS/1.6.1"
+        "User-Agent": f"FOREX-AI-SIGNALS/{APP_VERSION}"
     }
 
 
@@ -239,6 +241,16 @@ def account_object(data):
     return data
 
 
+def account_prefix(kind):
+    if kind == "REAL":
+        return "EXN_"
+
+    if kind == "DEMO":
+        return "EXN_DEMO_"
+
+    raise RuntimeError("Invalid account type")
+
+
 async def connect_account(kind):
     if kind not in ("REAL", "DEMO"):
         raise RuntimeError("Invalid account type")
@@ -248,11 +260,7 @@ async def connect_account(kind):
     if cache["access_point"] and cache["account"]:
         return cache["account"]
 
-    prefix = (
-        "EXN_"
-        if kind == "REAL"
-        else "EXN_DEMO_"
-    )
+    prefix = account_prefix(kind)
 
     api_key = env(prefix + "API_KEY")
     account_id = env(prefix + "ACCOUNT_ID")
@@ -320,6 +328,49 @@ async def connect_account(kind):
     return account
 
 
+async def get_instrument_conditions(kind, symbol):
+    if kind not in ("REAL", "DEMO"):
+        raise RuntimeError("Invalid account type")
+
+    if not re.fullmatch(
+        r"[A-Z0-9._-]{1,11}",
+        symbol
+    ):
+        raise RuntimeError("Invalid instrument symbol")
+
+    prefix = account_prefix(kind)
+
+    account_id = env(prefix + "ACCOUNT_ID")
+    api_key = env(prefix + "API_KEY")
+
+    private_key = load_signing_key(
+        prefix + "PRIVATE_KEY"
+    )
+
+    await connect_account(kind)
+
+    encoded_symbol = quote(symbol, safe="")
+
+    path = (
+        f"/v1/configuration/accounts/{account_id}"
+        f"/instruments/{encoded_symbol}/conditions"
+    )
+
+    data = await exness_get(
+        CONNECTIONS[kind]["access_point"],
+        path,
+        api_key,
+        private_key
+    )
+
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            "Invalid instrument conditions response"
+        )
+
+    return data
+
+
 async def get_candles(kind, symbol, timeframe, count=100):
     if timeframe not in TIMEFRAME_MINUTES:
         raise RuntimeError("Unsupported timeframe")
@@ -330,11 +381,7 @@ async def get_candles(kind, symbol, timeframe, count=100):
     ):
         raise RuntimeError("Invalid symbol")
 
-    prefix = (
-        "EXN_"
-        if kind == "REAL"
-        else "EXN_DEMO_"
-    )
+    prefix = account_prefix(kind)
 
     account_id = env(prefix + "ACCOUNT_ID")
     api_key = env(prefix + "API_KEY")
@@ -546,10 +593,10 @@ def risk_preview(balance, risk_percent):
             2
         ),
         "lot_size": None,
-        "status": "WAITING_FOR_INSTRUMENT_SPECIFICATIONS",
+        "status": "WAITING_FOR_VERIFIED_TICK_VALUE",
         "note": (
-            "Lot size cannot be safely calculated "
-            "without verified contract and tick-value data."
+            "Lot calculation is disabled until verified "
+            "tick value and contract specifications are available."
         )
     }
 
@@ -558,7 +605,7 @@ def risk_preview(balance, risk_percent):
 async def home():
     return {
         "application": "FOREX AI SIGNALS",
-        "version": "1.6.1",
+        "version": APP_VERSION,
         "server": "ONLINE",
         "real_account": "READ_ONLY",
         "practice_account": "SEPARATE",
@@ -574,6 +621,7 @@ async def health():
 
     return {
         "status": "OK",
+        "version": APP_VERSION,
         "server_time": datetime.now(
             timezone.utc
         ).isoformat(),
@@ -640,6 +688,52 @@ async def practice_broker():
             "broker": "EXNESS",
             "connection": "FAILED",
             "account_type": "PRACTICE",
+            "execution": False,
+            "error": str(error)
+        }
+
+
+@app.get("/practice/instrument/{symbol}")
+async def practice_instrument(symbol: str):
+    try:
+        symbol = symbol.upper()
+
+        account = await connect_account("DEMO")
+
+        if account.get("is_demo") is not True:
+            raise RuntimeError(
+                "Account verification failed"
+            )
+
+        conditions = await get_instrument_conditions(
+            "DEMO",
+            symbol
+        )
+
+        return {
+            "broker": "EXNESS",
+            "account": "PRACTICE",
+            "account_verified": True,
+            "symbol": symbol,
+            "instrument_conditions": conditions,
+            "lot_calculation": {
+                "status": "NOT_CALCULATED",
+                "lot_size": None,
+                "reason": (
+                    "Instrument conditions alone do not "
+                    "confirm monetary tick value."
+                )
+            },
+            "execution": False,
+            "mode": "DRY_RUN"
+        }
+
+    except Exception as error:
+        return {
+            "broker": "EXNESS",
+            "account": "PRACTICE",
+            "symbol": symbol.upper(),
+            "status": "FAILED",
             "execution": False,
             "error": str(error)
         }
