@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 app = FastAPI(
     title="FOREX AI SIGNALS",
-    version="1.6.0"
+    version="1.6.1"
 )
 
 TIMEFRAMES = ["MN1", "W1", "D1", "H4", "H1", "M15", "M5"]
@@ -32,6 +32,20 @@ TIMEFRAME_MINUTES = {
     "W1": 10080,
     "MN1": 43200
 }
+
+REAL_VARIABLES = [
+    "EXN_API_KEY",
+    "EXN_PRIVATE_KEY",
+    "EXN_ACCOUNT_ID",
+    "EXN_DISCOVERY_BASE_URL"
+]
+
+PRACTICE_VARIABLES = [
+    "EXN_DEMO_API_KEY",
+    "EXN_DEMO_PRIVATE_KEY",
+    "EXN_DEMO_ACCOUNT_ID",
+    "EXN_DEMO_DISCOVERY_BASE_URL"
+]
 
 SETTINGS = {
     "markets": {
@@ -63,8 +77,6 @@ SETTINGS = {
     "execution_mode": "DRY_RUN"
 }
 
-
-# Internal account separation
 CONNECTIONS = {
     "REAL": {
         "access_point": None,
@@ -80,12 +92,21 @@ CONNECTIONS = {
 def env(name):
     value = os.getenv(name)
 
-    if not value:
+    if not value or not value.strip():
         raise RuntimeError(
             f"Missing environment variable: {name}"
         )
 
     return value.strip()
+
+
+def check_variables(names):
+    return {
+        name: bool(
+            os.environ.get(name, "").strip()
+        )
+        for name in names
+    }
 
 
 def b64url(data):
@@ -178,7 +199,7 @@ def signed_headers(api_key, private_key, path):
         "EXN-DATA": b64url(payload_bytes),
         "EXN-SIGN": b64url(signature),
         "Accept": "application/json",
-        "User-Agent": "FOREX-AI-SIGNALS/1.6.0"
+        "User-Agent": "FOREX-AI-SIGNALS/1.6.1"
     }
 
 
@@ -299,16 +320,9 @@ async def connect_account(kind):
     return account
 
 
-async def get_candles(
-    kind,
-    symbol,
-    timeframe,
-    count=100
-):
+async def get_candles(kind, symbol, timeframe, count=100):
     if timeframe not in TIMEFRAME_MINUTES:
-        raise RuntimeError(
-            "Unsupported timeframe"
-        )
+        raise RuntimeError("Unsupported timeframe")
 
     if not re.fullmatch(
         r"[A-Z0-9_]{3,20}",
@@ -332,7 +346,6 @@ async def get_candles(
     await connect_account(kind)
 
     minutes = TIMEFRAME_MINUTES[timeframe]
-
     period = minutes * count * 2
 
     start = (
@@ -363,9 +376,7 @@ async def get_candles(
     candles = data.get("candles", [])
 
     if not isinstance(candles, list):
-        raise RuntimeError(
-            "Invalid candle response"
-        )
+        raise RuntimeError("Invalid candle response")
 
     return candles
 
@@ -547,7 +558,7 @@ def risk_preview(balance, risk_percent):
 async def home():
     return {
         "application": "FOREX AI SIGNALS",
-        "version": "1.6.0",
+        "version": "1.6.1",
         "server": "ONLINE",
         "real_account": "READ_ONLY",
         "practice_account": "SEPARATE",
@@ -558,26 +569,22 @@ async def home():
 
 @app.get("/health")
 async def health():
+    real_checks = check_variables(REAL_VARIABLES)
+    practice_checks = check_variables(PRACTICE_VARIABLES)
+
     return {
         "status": "OK",
         "server_time": datetime.now(
             timezone.utc
         ).isoformat(),
-
-        "real_credentials": bool(
-            os.getenv("EXN_API_KEY")
-            and os.getenv("EXN_PRIVATE_KEY")
-            and os.getenv("EXN_ACCOUNT_ID")
-            and os.getenv("EXN_DISCOVERY_BASE_URL")
+        "real_variable_checks": real_checks,
+        "practice_variable_checks": practice_checks,
+        "real_credentials": all(
+            real_checks.values()
         ),
-
-        "practice_credentials": bool(
-            os.getenv("EXN_DEMO_API_KEY")
-            and os.getenv("EXN_DEMO_PRIVATE_KEY")
-            and os.getenv("EXN_DEMO_ACCOUNT_ID")
-            and os.getenv("EXN_DEMO_DISCOVERY_BASE_URL")
+        "practice_credentials": all(
+            practice_checks.values()
         ),
-
         "execution": False
     }
 
