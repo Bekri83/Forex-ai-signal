@@ -5,18 +5,20 @@ import json
 import base64
 import hashlib
 import time
+
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
 import httpx
 from fastapi import FastAPI, HTTPException
+
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 
 app = FastAPI(
     title="FOREX AI SIGNALS",
-    version="1.5.0"
+    version="1.6.0"
 )
 
 TIMEFRAMES = ["MN1", "W1", "D1", "H4", "H1", "M15", "M5"]
@@ -47,7 +49,7 @@ SETTINGS = {
         "RETEST"
     ],
     "capital": {
-        "demo_balance": 1000,
+        "practice_balance": 1000,
         "risk_percent": 1,
         "risk_amount": 10,
         "lot_calculation": "REQUIRES_INSTRUMENT_SPECIFICATIONS"
@@ -61,7 +63,8 @@ SETTINGS = {
     "execution_mode": "DRY_RUN"
 }
 
-# Separate connections: REAL and DEMO
+
+# Internal account separation
 CONNECTIONS = {
     "REAL": {
         "access_point": None,
@@ -76,15 +79,19 @@ CONNECTIONS = {
 
 def env(name):
     value = os.getenv(name)
+
     if not value:
         raise RuntimeError(
             f"Missing environment variable: {name}"
         )
+
     return value.strip()
 
 
 def b64url(data):
-    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+    return base64.urlsafe_b64encode(
+        data
+    ).decode().rstrip("=")
 
 
 def load_signing_key(variable):
@@ -97,15 +104,24 @@ def load_signing_key(variable):
         )
 
         if not isinstance(key, Ed25519PrivateKey):
-            raise RuntimeError("Private key must be Ed25519")
+            raise RuntimeError(
+                "Private key must be Ed25519"
+            )
 
         return key
 
-    clean = re.sub(r"[^0-9a-fA-F]", "", raw)
+    clean = re.sub(
+        r"[^0-9a-fA-F]",
+        "",
+        raw
+    )
+
     key_bytes = bytes.fromhex(clean)
 
     if len(key_bytes) == 32:
-        return Ed25519PrivateKey.from_private_bytes(key_bytes)
+        return Ed25519PrivateKey.from_private_bytes(
+            key_bytes
+        )
 
     if len(key_bytes) == 64:
         key = Ed25519PrivateKey.from_private_bytes(
@@ -118,11 +134,15 @@ def load_signing_key(variable):
         )
 
         if actual_public != key_bytes[32:]:
-            raise RuntimeError("Public key verification failed")
+            raise RuntimeError(
+                "Public key verification failed"
+            )
 
         return key
 
-    raise RuntimeError("Invalid Ed25519 private key length")
+    raise RuntimeError(
+        "Invalid Ed25519 private key length"
+    )
 
 
 def signed_headers(api_key, private_key, path):
@@ -158,7 +178,7 @@ def signed_headers(api_key, private_key, path):
         "EXN-DATA": b64url(payload_bytes),
         "EXN-SIGN": b64url(signature),
         "Accept": "application/json",
-        "User-Agent": "FOREX-AI-SIGNALS/1.5.0"
+        "User-Agent": "FOREX-AI-SIGNALS/1.6.0"
     }
 
 
@@ -189,7 +209,10 @@ async def exness_get(host, path, api_key, private_key):
 
 
 def account_object(data):
-    if isinstance(data, dict) and isinstance(data.get("account"), dict):
+    if (
+        isinstance(data, dict)
+        and isinstance(data.get("account"), dict)
+    ):
         return data["account"]
 
     return data
@@ -204,11 +227,18 @@ async def connect_account(kind):
     if cache["access_point"] and cache["account"]:
         return cache["account"]
 
-    prefix = "EXN_" if kind == "REAL" else "EXN_DEMO_"
+    prefix = (
+        "EXN_"
+        if kind == "REAL"
+        else "EXN_DEMO_"
+    )
 
     api_key = env(prefix + "API_KEY")
     account_id = env(prefix + "ACCOUNT_ID")
-    private_key = load_signing_key(prefix + "PRIVATE_KEY")
+
+    private_key = load_signing_key(
+        prefix + "PRIVATE_KEY"
+    )
 
     discovery_host = env(
         prefix + "DISCOVERY_BASE_URL"
@@ -229,7 +259,9 @@ async def connect_account(kind):
     access_point = discovery.get("access_point")
 
     if not access_point:
-        raise RuntimeError("Access point not returned")
+        raise RuntimeError(
+            "Access point not returned"
+        )
 
     cache["access_point"] = access_point.rstrip("/")
 
@@ -250,12 +282,14 @@ async def connect_account(kind):
 
     if kind == "DEMO" and is_demo is not True:
         cache["access_point"] = None
+
         raise RuntimeError(
-            "SAFETY BLOCK: Account is not verified as DEMO"
+            "SAFETY BLOCK: Account verification failed"
         )
 
     if kind == "REAL" and is_demo is not False:
         cache["access_point"] = None
+
         raise RuntimeError(
             "REAL account verification failed"
         )
@@ -265,20 +299,37 @@ async def connect_account(kind):
     return account
 
 
-async def get_candles(kind, symbol, timeframe, count=100):
+async def get_candles(
+    kind,
+    symbol,
+    timeframe,
+    count=100
+):
     if timeframe not in TIMEFRAME_MINUTES:
-        raise RuntimeError("Unsupported timeframe")
+        raise RuntimeError(
+            "Unsupported timeframe"
+        )
 
-    if not re.fullmatch(r"[A-Z0-9_]{3,20}", symbol):
+    if not re.fullmatch(
+        r"[A-Z0-9_]{3,20}",
+        symbol
+    ):
         raise RuntimeError("Invalid symbol")
 
-    prefix = "EXN_" if kind == "REAL" else "EXN_DEMO_"
+    prefix = (
+        "EXN_"
+        if kind == "REAL"
+        else "EXN_DEMO_"
+    )
 
     account_id = env(prefix + "ACCOUNT_ID")
     api_key = env(prefix + "API_KEY")
-    private_key = load_signing_key(prefix + "PRIVATE_KEY")
 
-    account = await connect_account(kind)
+    private_key = load_signing_key(
+        prefix + "PRIVATE_KEY"
+    )
+
+    await connect_account(kind)
 
     minutes = TIMEFRAME_MINUTES[timeframe]
 
@@ -312,7 +363,9 @@ async def get_candles(kind, symbol, timeframe, count=100):
     candles = data.get("candles", [])
 
     if not isinstance(candles, list):
-        raise RuntimeError("Invalid candle response")
+        raise RuntimeError(
+            "Invalid candle response"
+        )
 
     return candles
 
@@ -331,20 +384,17 @@ def analyze_smc(candles):
             key=lambda x: x["time"]
         )
 
-        highs = [float(c["high"]) for c in candles]
-        lows = [float(c["low"]) for c in candles]
-        closes = [float(c["close"]) for c in candles]
-
         last = candles[-1]
-
         previous = candles[:-1]
 
         recent_high = max(
-            float(c["high"]) for c in previous[-20:]
+            float(c["high"])
+            for c in previous[-20:]
         )
 
         recent_low = min(
-            float(c["low"]) for c in previous[-20:]
+            float(c["low"])
+            for c in previous[-20:]
         )
 
         last_high = float(last["high"])
@@ -383,7 +433,11 @@ def analyze_smc(candles):
         bearish_ob = False
 
         if len(candles) >= 5:
-            for i in range(len(candles) - 4, 0, -1):
+            for i in range(
+                len(candles) - 4,
+                0,
+                -1
+            ):
                 current = candles[i]
                 following = candles[i + 1]
 
@@ -431,7 +485,10 @@ def analyze_smc(candles):
         return {
             "signal": signal,
             "reason": reason,
-            "confidence_score": max(buy_score, sell_score),
+            "confidence_score": max(
+                buy_score,
+                sell_score
+            ),
             "buy_score": buy_score,
             "sell_score": sell_score,
             "liquidity_sweep": {
@@ -454,7 +511,12 @@ def analyze_smc(candles):
             "last_candle_time": last["time"]
         }
 
-    except (KeyError, TypeError, ValueError) as error:
+    except (
+        KeyError,
+        TypeError,
+        ValueError
+    ) as error:
+
         return {
             "signal": "WAIT",
             "reason": f"Invalid candle data: {error}",
@@ -468,7 +530,10 @@ def risk_preview(balance, risk_percent):
     return {
         "balance": balance,
         "risk_percent": risk_percent,
-        "maximum_target_loss": round(risk_amount, 2),
+        "maximum_target_loss": round(
+            risk_amount,
+            2
+        ),
         "lot_size": None,
         "status": "WAITING_FOR_INSTRUMENT_SPECIFICATIONS",
         "note": (
@@ -482,10 +547,10 @@ def risk_preview(balance, risk_percent):
 async def home():
     return {
         "application": "FOREX AI SIGNALS",
-        "version": "1.5.0",
+        "version": "1.6.0",
         "server": "ONLINE",
         "real_account": "READ_ONLY",
-        "demo_account": "SEPARATE",
+        "practice_account": "SEPARATE",
         "execution": False,
         "mode": "DRY_RUN"
     }
@@ -498,18 +563,21 @@ async def health():
         "server_time": datetime.now(
             timezone.utc
         ).isoformat(),
+
         "real_credentials": bool(
             os.getenv("EXN_API_KEY")
             and os.getenv("EXN_PRIVATE_KEY")
             and os.getenv("EXN_ACCOUNT_ID")
             and os.getenv("EXN_DISCOVERY_BASE_URL")
         ),
-        "demo_credentials": bool(
+
+        "practice_credentials": bool(
             os.getenv("EXN_DEMO_API_KEY")
             and os.getenv("EXN_DEMO_PRIVATE_KEY")
             and os.getenv("EXN_DEMO_ACCOUNT_ID")
             and os.getenv("EXN_DEMO_DISCOVERY_BASE_URL")
         ),
+
         "execution": False
     }
 
@@ -530,7 +598,9 @@ async def real_broker():
             "account_type": "REAL",
             "permission": "READ_ONLY",
             "trading": False,
-            "account_verified": account.get("is_demo") is False
+            "account_verified": (
+                account.get("is_demo") is False
+            )
         }
 
     except Exception as error:
@@ -542,16 +612,18 @@ async def real_broker():
         }
 
 
-@app.get("/demo/broker")
-async def demo_broker():
+@app.get("/practice/broker")
+async def practice_broker():
     try:
         account = await connect_account("DEMO")
 
         return {
             "broker": "EXNESS",
             "connection": "CONNECTED",
-            "account_type": "DEMO",
-            "demo_verified": account.get("is_demo") is True,
+            "account_type": "PRACTICE",
+            "account_verified": (
+                account.get("is_demo") is True
+            ),
             "execution": False,
             "mode": "DRY_RUN"
         }
@@ -560,7 +632,7 @@ async def demo_broker():
         return {
             "broker": "EXNESS",
             "connection": "FAILED",
-            "account_type": "DEMO",
+            "account_type": "PRACTICE",
             "execution": False,
             "error": str(error)
         }
@@ -592,7 +664,11 @@ async def candles_endpoint(
         return {
             "symbol": symbol,
             "timeframe": timeframe,
-            "status": "SUCCESS" if candles else "NO_CANDLES",
+            "status": (
+                "SUCCESS"
+                if candles
+                else "NO_CANDLES"
+            ),
             "candles_count": len(candles),
             "candles": candles
         }
@@ -642,8 +718,8 @@ async def analyze_endpoint(
         }
 
 
-@app.get("/demo/analyze/{symbol}")
-async def demo_analyze_endpoint(
+@app.get("/practice/analyze/{symbol}")
+async def practice_analyze_endpoint(
     symbol: str,
     timeframe: str = "M5"
 ):
@@ -654,7 +730,9 @@ async def demo_analyze_endpoint(
         account = await connect_account("DEMO")
 
         if account.get("is_demo") is not True:
-            raise RuntimeError("DEMO verification failed")
+            raise RuntimeError(
+                "Account verification failed"
+            )
 
         candles = await get_candles(
             "DEMO",
@@ -670,8 +748,8 @@ async def demo_analyze_endpoint(
         return {
             "symbol": symbol,
             "timeframe": timeframe,
-            "account": "DEMO",
-            "demo_verified": True,
+            "account": "PRACTICE",
+            "account_verified": True,
             "analysis": analysis,
             "risk_management": capital,
             "execution": False,
@@ -684,7 +762,7 @@ async def demo_analyze_endpoint(
     except Exception as error:
         return {
             "symbol": symbol.upper(),
-            "account": "DEMO",
+            "account": "PRACTICE",
             "signal": "WAIT",
             "execution": False,
             "error": str(error)
