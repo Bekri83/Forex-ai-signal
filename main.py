@@ -6,6 +6,7 @@ import base64
 import hashlib
 import time
 import asyncio
+import math
 
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode, quote
@@ -17,15 +18,12 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 
-APP_VERSION = "1.10.0"
+APP_VERSION = "1.11.0"
 
-app = FastAPI(
-    title="FOREX AI SIGNALS",
-    version=APP_VERSION
-)
+app = FastAPI(title="FOREX AI SIGNALS", version=APP_VERSION)
 
 # --------------------------------------------------
-# TIMEFRAMES
+# TIMEFRAMES - PRESERVED
 # --------------------------------------------------
 
 TIMEFRAMES = ["W1", "D1", "H4", "H1", "M15", "M5"]
@@ -39,7 +37,6 @@ TIMEFRAME_MINUTES = {
     "W1": 10080
 }
 
-# عدد الشموع المطلوبة للتحليل
 TIMEFRAME_CANDLE_COUNTS = {
     "W1": 50,
     "D1": 50,
@@ -49,8 +46,6 @@ TIMEFRAME_CANDLE_COUNTS = {
     "M5": 20
 }
 
-# أقصى عمر مسموح لآخر شمعة مغلقة
-# مضاعف مدة الإطار الزمني
 MAX_CANDLE_AGE_MULTIPLIER = 2
 
 REAL_VARIABLES = [
@@ -67,9 +62,8 @@ PRACTICE_VARIABLES = [
     "EXN_DEMO_DISCOVERY_BASE_URL"
 ]
 
-
 # --------------------------------------------------
-# SETTINGS
+# SETTINGS - ORIGINAL VALUES PRESERVED
 # --------------------------------------------------
 
 SETTINGS = {
@@ -78,9 +72,7 @@ SETTINGS = {
         "forex": "ALL_PAIRS",
         "crypto": ["BTCUSD"]
     },
-
     "timeframes": TIMEFRAMES,
-
     "analysis": [
         "LIQUIDITY",
         "BOS",
@@ -90,14 +82,12 @@ SETTINGS = {
         "RETEST",
         "DAILY_LAST_CANDLES"
     ],
-
     "strategies": {
         "SMC": {
             "enabled": True,
             "independent": True,
             "blocks_new_strategy": False
         },
-
         "TREND": {
             "enabled": True,
             "method": "EMA_MULTI_TIMEFRAME",
@@ -106,7 +96,6 @@ SETTINGS = {
             "minimum_aligned_timeframes": 4
         }
     },
-
     "candle_analysis": {
         "W1": 50,
         "D1": 50,
@@ -117,7 +106,6 @@ SETTINGS = {
         "recent_closed_candles": 5,
         "daily_closed_candles": 5
     },
-
     "basket": {
         "enabled": True,
         "mode": "SIMULATION_ONLY",
@@ -127,7 +115,6 @@ SETTINGS = {
         "stop_adding_if_trend_reverses": True,
         "close_basket_when_net_profit_positive": True
     },
-
     "profit_protection": {
         "enabled": True,
         "trigger_per_lot": {
@@ -138,44 +125,32 @@ SETTINGS = {
         "lock_fraction": 0.50,
         "trailing_lock": True
     },
-
     "capital": {
         "practice_balance": 1000,
         "risk_percent": 1,
         "risk_amount": 10,
         "lot_calculation": "FIXED_SEQUENCE"
     },
-
     "news_filter": {
         "impact": "HIGH",
         "before_minutes": 15,
         "after_minutes": 15
     },
-
     "execution": False,
     "execution_mode": "DRY_RUN"
 }
-
 
 # --------------------------------------------------
 # CONNECTIONS AND CACHE
 # --------------------------------------------------
 
 CONNECTIONS = {
-    "REAL": {
-        "access_point": None,
-        "account": None
-    },
-    "DEMO": {
-        "access_point": None,
-        "account": None
-    }
+    "REAL": {"access_point": None, "account": None},
+    "DEMO": {"access_point": None, "account": None}
 }
 
 TIMEFRAME_SCAN_DELAY = 3
-
 RATE_LIMIT_UNTIL = 0
-
 CANDLE_CACHE = {}
 
 CANDLE_CACHE_TTL = {
@@ -187,19 +162,14 @@ CANDLE_CACHE_TTL = {
     "W1": 3600
 }
 
-
 # --------------------------------------------------
 # ENVIRONMENT AND SECURITY
 # --------------------------------------------------
 
 def env(name):
     value = os.getenv(name)
-
     if not value or not value.strip():
-        raise RuntimeError(
-            f"Missing environment variable: {name}"
-        )
-
+        raise RuntimeError(f"Missing environment variable: {name}")
     return value.strip()
 
 
@@ -211,9 +181,7 @@ def check_variables(names):
 
 
 def b64url(data):
-    return base64.urlsafe_b64encode(
-        data
-    ).decode().rstrip("=")
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
 
 
 def load_signing_key(variable):
@@ -224,55 +192,32 @@ def load_signing_key(variable):
             raw.replace("\\n", "\n").encode(),
             password=None
         )
-
         if not isinstance(key, Ed25519PrivateKey):
-            raise RuntimeError(
-                "Private key must be Ed25519"
-            )
-
+            raise RuntimeError("Private key must be Ed25519")
         return key
 
-    clean = re.sub(
-        r"[^0-9a-fA-F]",
-        "",
-        raw
-    )
-
+    clean = re.sub(r"[^0-9a-fA-F]", "", raw)
     key_bytes = bytes.fromhex(clean)
 
     if len(key_bytes) == 32:
-        return Ed25519PrivateKey.from_private_bytes(
-            key_bytes
-        )
+        return Ed25519PrivateKey.from_private_bytes(key_bytes)
 
     if len(key_bytes) == 64:
-        key = Ed25519PrivateKey.from_private_bytes(
-            key_bytes[:32]
-        )
-
+        key = Ed25519PrivateKey.from_private_bytes(key_bytes[:32])
         actual_public = key.public_key().public_bytes(
             encoding=serialization.Encoding.Raw,
             format=serialization.PublicFormat.Raw
         )
-
         if actual_public != key_bytes[32:]:
-            raise RuntimeError(
-                "Public key verification failed"
-            )
-
+            raise RuntimeError("Public key verification failed")
         return key
 
-    raise RuntimeError(
-        "Invalid Ed25519 private key length"
-    )
+    raise RuntimeError("Invalid Ed25519 private key length")
 
 
 def signed_headers(api_key, private_key, path):
     timestamp = int(time.time() * 1000)
-
-    body_hash = b64url(
-        hashlib.sha256(b"").digest()
-    )
+    body_hash = b64url(hashlib.sha256(b"").digest())
 
     payload = {
         "api_key": api_key,
@@ -305,44 +250,33 @@ def signed_headers(api_key, private_key, path):
 
 
 # --------------------------------------------------
-# EXNESS HTTP WITH RATE LIMIT PROTECTION
+# EXNESS HTTP AND RATE LIMIT PROTECTION
 # --------------------------------------------------
 
 async def exness_get(host, path, api_key, private_key):
-
     global RATE_LIMIT_UNTIL
 
     now = time.time()
 
     if now < RATE_LIMIT_UNTIL:
         remaining = int(RATE_LIMIT_UNTIL - now) + 1
-
         raise RuntimeError(
-            "Exness rate limit cooldown: "
-            f"wait {remaining} seconds"
+            f"Exness rate limit cooldown: wait {remaining} seconds"
         )
 
-    headers = signed_headers(
-        api_key,
-        private_key,
-        path
-    )
+    headers = signed_headers(api_key, private_key, path)
 
     async with httpx.AsyncClient(
         timeout=30,
         follow_redirects=True
     ) as client:
-
         response = await client.get(
             host.rstrip("/") + path,
             headers=headers
         )
 
     if response.status_code == 429:
-
-        retry_after = response.headers.get(
-            "Retry-After"
-        )
+        retry_after = response.headers.get("Retry-After")
 
         try:
             wait_seconds = int(retry_after)
@@ -350,10 +284,7 @@ async def exness_get(host, path, api_key, private_key):
             wait_seconds = 60
 
         wait_seconds = max(wait_seconds, 60)
-
-        RATE_LIMIT_UNTIL = (
-            time.time() + wait_seconds
-        )
+        RATE_LIMIT_UNTIL = time.time() + wait_seconds
 
         raise RuntimeError(
             "Exness HTTP 429: REQUEST_RATE_LIMIT. "
@@ -362,11 +293,13 @@ async def exness_get(host, path, api_key, private_key):
 
     if response.status_code != 200:
         raise RuntimeError(
-            f"Exness HTTP {response.status_code}: "
-            f"{response.text[:800]}"
+            f"Exness HTTP {response.status_code}: {response.text[:800]}"
         )
 
-    return response.json()
+    try:
+        return response.json()
+    except ValueError:
+        raise RuntimeError("Exness returned invalid JSON")
 
 
 # --------------------------------------------------
@@ -374,27 +307,20 @@ async def exness_get(host, path, api_key, private_key):
 # --------------------------------------------------
 
 def account_object(data):
-    if (
-        isinstance(data, dict)
-        and isinstance(data.get("account"), dict)
-    ):
+    if isinstance(data, dict) and isinstance(data.get("account"), dict):
         return data["account"]
-
     return data
 
 
 def account_prefix(kind):
     if kind == "REAL":
         return "EXN_"
-
     if kind == "DEMO":
         return "EXN_DEMO_"
-
     raise RuntimeError("Invalid account type")
 
 
 async def connect_account(kind):
-
     if kind not in ("REAL", "DEMO"):
         raise RuntimeError("Invalid account type")
 
@@ -404,17 +330,10 @@ async def connect_account(kind):
         return cache["account"]
 
     prefix = account_prefix(kind)
-
     api_key = env(prefix + "API_KEY")
     account_id = env(prefix + "ACCOUNT_ID")
-
-    private_key = load_signing_key(
-        prefix + "PRIVATE_KEY"
-    )
-
-    discovery_host = env(
-        prefix + "DISCOVERY_BASE_URL"
-    ).rstrip("/")
+    private_key = load_signing_key(prefix + "PRIVATE_KEY")
+    discovery_host = env(prefix + "DISCOVERY_BASE_URL").rstrip("/")
 
     discovery_path = (
         "/v1/trading/access-point?"
@@ -431,9 +350,7 @@ async def connect_account(kind):
     access_point = discovery.get("access_point")
 
     if not access_point:
-        raise RuntimeError(
-            "Access point not returned"
-        )
+        raise RuntimeError("Access point not returned")
 
     cache["access_point"] = access_point.rstrip("/")
 
@@ -449,25 +366,19 @@ async def connect_account(kind):
     )
 
     account = account_object(result)
-
     is_demo = account.get("is_demo")
 
     if kind == "DEMO" and is_demo is not True:
         cache["access_point"] = None
-
-        raise RuntimeError(
-            "SAFETY BLOCK: Account verification failed"
-        )
+        cache["account"] = None
+        raise RuntimeError("SAFETY BLOCK: Account verification failed")
 
     if kind == "REAL" and is_demo is not False:
         cache["access_point"] = None
-
-        raise RuntimeError(
-            "REAL account verification failed"
-        )
+        cache["account"] = None
+        raise RuntimeError("REAL account verification failed")
 
     cache["account"] = account
-
     return account
 
 
@@ -476,29 +387,20 @@ async def connect_account(kind):
 # --------------------------------------------------
 
 async def get_instrument_conditions(kind, symbol):
-
     if kind not in ("REAL", "DEMO"):
         raise RuntimeError("Invalid account type")
 
-    if not re.fullmatch(
-        r"[A-Z0-9._-]{1,11}",
-        symbol
-    ):
+    if not re.fullmatch(r"[A-Z0-9._-]{1,11}", symbol):
         raise RuntimeError("Invalid instrument symbol")
 
     prefix = account_prefix(kind)
-
     account_id = env(prefix + "ACCOUNT_ID")
     api_key = env(prefix + "API_KEY")
-
-    private_key = load_signing_key(
-        prefix + "PRIVATE_KEY"
-    )
+    private_key = load_signing_key(prefix + "PRIVATE_KEY")
 
     await connect_account(kind)
 
     encoded_symbol = quote(symbol, safe="")
-
     path = (
         f"/v1/configuration/accounts/{account_id}"
         f"/instruments/{encoded_symbol}/conditions"
@@ -512,9 +414,7 @@ async def get_instrument_conditions(kind, symbol):
     )
 
     if not isinstance(data, dict):
-        raise RuntimeError(
-            "Invalid instrument conditions response"
-        )
+        raise RuntimeError("Invalid instrument conditions response")
 
     return data
 
@@ -524,17 +424,11 @@ async def get_instrument_conditions(kind, symbol):
 # --------------------------------------------------
 
 def parse_candle_time(value):
-
     if isinstance(value, (int, float)):
         timestamp = float(value)
-
         if timestamp > 100000000000:
             timestamp /= 1000
-
-        return datetime.fromtimestamp(
-            timestamp,
-            tz=timezone.utc
-        )
+        return datetime.fromtimestamp(timestamp, tz=timezone.utc)
 
     if not isinstance(value, str):
         raise ValueError("Invalid candle time")
@@ -547,31 +441,22 @@ def parse_candle_time(value):
     result = datetime.fromisoformat(text)
 
     if result.tzinfo is None:
-        result = result.replace(
-            tzinfo=timezone.utc
-        )
+        result = result.replace(tzinfo=timezone.utc)
 
     return result.astimezone(timezone.utc)
 
 
 def candle_is_closed(candle, timeframe, now=None):
-
     if now is None:
         now = datetime.now(timezone.utc)
 
-    candle_time = parse_candle_time(
-        candle["time"]
-    )
-
-    duration = timedelta(
-        minutes=TIMEFRAME_MINUTES[timeframe]
-    )
+    candle_time = parse_candle_time(candle["time"])
+    duration = timedelta(minutes=TIMEFRAME_MINUTES[timeframe])
 
     return candle_time + duration <= now
 
 
 def closed_candles(candles, timeframe):
-
     now = datetime.now(timezone.utc)
 
     ordered = sorted(
@@ -581,32 +466,16 @@ def closed_candles(candles, timeframe):
 
     return [
         candle for candle in ordered
-        if candle_is_closed(
-            candle,
-            timeframe,
-            now
-        )
+        if candle_is_closed(candle, timeframe, now)
     ]
 
 
 def validate_candle_freshness(candles, timeframe):
-
     if not candles:
-        return {
-            "valid": False,
-            "reason": "No candles received"
-        }
+        return {"valid": False, "reason": "No candles received"}
 
     try:
-        ordered = sorted(
-            candles,
-            key=lambda x: parse_candle_time(x["time"])
-        )
-
-        closed = closed_candles(
-            ordered,
-            timeframe
-        )
+        closed = closed_candles(candles, timeframe)
 
         if not closed:
             return {
@@ -614,32 +483,19 @@ def validate_candle_freshness(candles, timeframe):
                 "reason": "No fully closed candles available"
             }
 
-        latest_time = parse_candle_time(
-            closed[-1]["time"]
-        )
-
+        latest_time = parse_candle_time(closed[-1]["time"])
         now = datetime.now(timezone.utc)
+        age_seconds = (now - latest_time).total_seconds()
 
-        age_seconds = (
-            now - latest_time
-        ).total_seconds()
-
-        timeframe_seconds = (
-            TIMEFRAME_MINUTES[timeframe] * 60
-        )
-
-        max_age = (
-            timeframe_seconds
-            * MAX_CANDLE_AGE_MULTIPLIER
-        )
+        timeframe_seconds = TIMEFRAME_MINUTES[timeframe] * 60
+        max_age = timeframe_seconds * MAX_CANDLE_AGE_MULTIPLIER
 
         if age_seconds > max_age:
             return {
                 "valid": False,
                 "reason": (
                     "Stale market data. "
-                    f"Last closed candle age: "
-                    f"{int(age_seconds)} seconds."
+                    f"Last closed candle age: {int(age_seconds)} seconds."
                 ),
                 "last_candle_time": latest_time.isoformat(),
                 "age_seconds": int(age_seconds),
@@ -660,80 +516,117 @@ def validate_candle_freshness(candles, timeframe):
         }
 
 
+def normalize_candles(raw_candles):
+    if not isinstance(raw_candles, list):
+        raise RuntimeError("Invalid candle response: candles must be a list")
+
+    normalized = []
+    seen_times = set()
+
+    for item in raw_candles:
+        if not isinstance(item, dict):
+            continue
+
+        try:
+            candle_time = parse_candle_time(item["time"])
+            o = float(item["open"])
+            h = float(item["high"])
+            l = float(item["low"])
+            c = float(item["close"])
+            volume = float(item.get("volume", 0) or 0)
+
+            values = (o, h, l, c, volume)
+
+            if not all(math.isfinite(x) for x in values):
+                continue
+
+            if h < l:
+                continue
+
+            if h < max(o, c) or l > min(o, c):
+                continue
+
+            time_key = candle_time.isoformat()
+
+            if time_key in seen_times:
+                continue
+
+            seen_times.add(time_key)
+
+            normalized.append({
+                "time": candle_time.isoformat(),
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": c,
+                "volume": volume
+            })
+
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+
+    normalized.sort(key=lambda x: parse_candle_time(x["time"]))
+    return normalized
+
+
 # --------------------------------------------------
-# MARKET DATA WITH CANDLE CACHE
+# MARKET DATA - CORRECTED HISTORICAL REQUEST
 # --------------------------------------------------
 
-async def get_candles(
-    kind,
-    symbol,
-    timeframe,
-    count=100
-):
-
+async def get_candles(kind, symbol, timeframe, count=100):
     if timeframe not in TIMEFRAME_MINUTES:
         raise RuntimeError("Unsupported timeframe")
 
     if kind not in ("REAL", "DEMO"):
         raise RuntimeError("Invalid account type")
 
-    if not re.fullmatch(
-        r"[A-Z0-9_]{3,20}",
-        symbol
-    ):
+    if not re.fullmatch(r"[A-Z0-9_]{3,20}", symbol):
         raise RuntimeError("Invalid symbol")
 
-    # نطلب شموعًا إضافية حتى نحصل على العدد المطلوب
-    # بعد استبعاد الشمعة التي لم تغلق بعد.
+    if not isinstance(count, int) or count < 1 or count > 500:
+        raise RuntimeError("Candle count must be between 1 and 500")
+
+    # نطلب شموعًا إضافية حتى نستبعد الشمعة المفتوحة.
     request_count = count + 2
 
-    cache_key = (
-        kind,
-        symbol,
-        timeframe,
-        request_count
-    )
-
-    now = time.time()
+    cache_key = (kind, symbol, timeframe, request_count)
+    now_epoch = time.time()
 
     cached = CANDLE_CACHE.get(cache_key)
+    ttl = CANDLE_CACHE_TTL.get(timeframe, 30)
 
-    ttl = CANDLE_CACHE_TTL.get(
-        timeframe,
-        30
-    )
-
+    # لا نعيد استخدام بيانات قديمة حتى لو لم تنتهِ مدة الكاش.
     if cached:
-        age = now - cached["timestamp"]
+        cache_age = now_epoch - cached["timestamp"]
+        cached_candles = cached["candles"]
+        cached_freshness = validate_candle_freshness(
+            cached_candles,
+            timeframe
+        )
 
-        if age < ttl:
-            return cached["candles"]
+        if cache_age < ttl and cached_freshness.get("valid"):
+            return cached_candles
+
+        CANDLE_CACHE.pop(cache_key, None)
 
     prefix = account_prefix(kind)
-
     account_id = env(prefix + "ACCOUNT_ID")
     api_key = env(prefix + "API_KEY")
-
-    private_key = load_signing_key(
-        prefix + "PRIVATE_KEY"
-    )
+    private_key = load_signing_key(prefix + "PRIVATE_KEY")
 
     await connect_account(kind)
 
-    minutes = TIMEFRAME_MINUTES[timeframe]
-
-    period = minutes * request_count * 3
-
-    start = (
-        datetime.now(timezone.utc)
-        - timedelta(minutes=period)
-    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Exness: count سالب يعني جلب الشموع السابقة من وقت from.
+    # from قريب من الوقت الحالي حتى لا نبدأ من تاريخ قديم.
+    from_time = datetime.now(timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
 
     params = urlencode({
         "instrument": symbol,
         "timeframe": timeframe,
-        "from": start,
-        "count": request_count,
+        "from": from_time,
+        "count": -request_count,
         "price_type": "bid"
     })
 
@@ -749,15 +642,33 @@ async def get_candles(
         private_key
     )
 
-    candles = data.get("candles", [])
+    if not isinstance(data, dict):
+        raise RuntimeError("Unexpected Exness candle response")
 
-    if not isinstance(candles, list):
-        raise RuntimeError("Invalid candle response")
+    raw_candles = data.get("candles")
 
-    CANDLE_CACHE[cache_key] = {
-        "timestamp": time.time(),
-        "candles": candles
-    }
+    if raw_candles is None:
+        raise RuntimeError(
+            "Exness response does not contain the candles field"
+        )
+
+    candles = normalize_candles(raw_candles)
+
+    if not candles:
+        raise RuntimeError(
+            "Exness returned no valid OHLC candles"
+        )
+
+    # لا نخزن بيانات غير صالحة أو قديمة في الكاش.
+    freshness = validate_candle_freshness(candles, timeframe)
+
+    if freshness.get("valid"):
+        CANDLE_CACHE[cache_key] = {
+            "timestamp": time.time(),
+            "candles": candles
+        }
+    else:
+        CANDLE_CACHE.pop(cache_key, None)
 
     return candles
 
@@ -767,12 +678,7 @@ async def get_candles(
 # --------------------------------------------------
 
 def analyze_last_candles(candles, timeframe, number=5):
-
-    closed = closed_candles(
-        candles,
-        timeframe
-    )
-
+    closed = closed_candles(candles, timeframe)
     recent = closed[-number:]
 
     if len(recent) < number:
@@ -788,11 +694,9 @@ def analyze_last_candles(candles, timeframe, number=5):
     bullish = 0
     bearish = 0
     doji = 0
-
     candle_details = []
 
     for candle in recent:
-
         o = float(candle["open"])
         h = float(candle["high"])
         l = float(candle["low"])
@@ -804,11 +708,9 @@ def analyze_last_candles(candles, timeframe, number=5):
         if c > o:
             direction = "BUY"
             bullish += 1
-
         elif c < o:
             direction = "SELL"
             bearish += 1
-
         else:
             direction = "DOJI"
             doji += 1
@@ -831,10 +733,8 @@ def analyze_last_candles(candles, timeframe, number=5):
 
     if bullish > bearish:
         momentum = "BUY"
-
     elif bearish > bullish:
         momentum = "SELL"
-
     else:
         momentum = "NEUTRAL"
 
@@ -850,35 +750,39 @@ def analyze_last_candles(candles, timeframe, number=5):
 
 
 # --------------------------------------------------
-# ORIGINAL SMC ENGINE - PRESERVED
+# SMC ENGINE - USES CLOSED CANDLES
 # --------------------------------------------------
 
-def analyze_smc(candles):
-
-    if len(candles) < 30:
-        return {
-            "signal": "WAIT",
-            "reason": "Not enough candles",
-            "confidence": 0
-        }
-
+def analyze_smc(candles, timeframe="M5"):
     try:
-        candles = sorted(
-            candles,
-            key=lambda x: parse_candle_time(x["time"])
-        )
+        if timeframe not in TIMEFRAME_MINUTES:
+            return {
+                "signal": "WAIT",
+                "reason": "Unsupported SMC timeframe",
+                "confidence_score": 0
+            }
+
+        candles = closed_candles(candles, timeframe)
+
+        if len(candles) < 30:
+            return {
+                "signal": "WAIT",
+                "reason": (
+                    "Not enough closed candles. "
+                    f"Need 30; received {len(candles)}"
+                ),
+                "confidence_score": 0
+            }
 
         last = candles[-1]
         previous = candles[:-1]
 
         recent_high = max(
-            float(c["high"])
-            for c in previous[-20:]
+            float(c["high"]) for c in previous[-20:]
         )
 
         recent_low = min(
-            float(c["low"])
-            for c in previous[-20:]
+            float(c["low"]) for c in previous[-20:]
         )
 
         last_high = float(last["high"])
@@ -905,23 +809,14 @@ def analyze_smc(candles):
             a = candles[-3]
             c = candles[-1]
 
-            fvg_buy = (
-                float(c["low"]) > float(a["high"])
-            )
-
-            fvg_sell = (
-                float(c["high"]) < float(a["low"])
-            )
+            fvg_buy = float(c["low"]) > float(a["high"])
+            fvg_sell = float(c["high"]) < float(a["low"])
 
         bullish_ob = False
         bearish_ob = False
 
         if len(candles) >= 5:
-            for i in range(
-                len(candles) - 4,
-                0,
-                -1
-            ):
+            for i in range(len(candles) - 4, 0, -1):
                 current = candles[i]
                 following = candles[i + 1]
 
@@ -961,7 +856,6 @@ def analyze_smc(candles):
         if buy_score >= 3 and buy_score > sell_score:
             signal = "BUY"
             reason = "Bullish SMC conditions detected"
-
         elif sell_score >= 3 and sell_score > buy_score:
             signal = "SELL"
             reason = "Bearish SMC conditions detected"
@@ -969,10 +863,7 @@ def analyze_smc(candles):
         return {
             "signal": signal,
             "reason": reason,
-            "confidence_score": max(
-                buy_score,
-                sell_score
-            ),
+            "confidence_score": max(buy_score, sell_score),
             "buy_score": buy_score,
             "sell_score": sell_score,
             "liquidity_sweep": {
@@ -992,15 +883,12 @@ def analyze_smc(candles):
                 "bearish": bearish_ob
             },
             "last_close": last_close,
-            "last_candle_time": last["time"]
+            "last_candle_time": last["time"],
+            "candles_used": len(candles),
+            "closed_candles_only": True
         }
 
-    except (
-        KeyError,
-        TypeError,
-        ValueError
-    ) as error:
-
+    except (KeyError, TypeError, ValueError) as error:
         return {
             "signal": "WAIT",
             "reason": f"Invalid candle data: {error}",
@@ -1013,19 +901,14 @@ def analyze_smc(candles):
 # --------------------------------------------------
 
 def calculate_ema(values, period):
-
     if len(values) < period:
         return None
 
     multiplier = 2 / (period + 1)
-
     ema = sum(values[:period]) / period
 
     for value in values[period:]:
-        ema = (
-            value * multiplier
-            + ema * (1 - multiplier)
-        )
+        ema = value * multiplier + ema * (1 - multiplier)
 
     return ema
 
@@ -1035,14 +918,10 @@ def calculate_ema(values, period):
 # --------------------------------------------------
 
 def analyze_trend_timeframe(candles, timeframe):
-
     required = TIMEFRAME_CANDLE_COUNTS[timeframe]
 
     try:
-        closed = closed_candles(
-            candles,
-            timeframe
-        )
+        closed = closed_candles(candles, timeframe)
 
         if len(closed) < required:
             return {
@@ -1069,31 +948,17 @@ def analyze_trend_timeframe(candles, timeframe):
                 "freshness": freshness
             }
 
-        closes = [
-            float(c["close"])
-            for c in selected
-        ]
+        closes = [float(c["close"]) for c in selected]
 
         if timeframe in ("M15", "M5"):
-
             fast_period = 9
             slow_period = 20
-
         else:
-
             fast_period = 20
             slow_period = 50
 
-        fast_ema = calculate_ema(
-            closes,
-            fast_period
-        )
-
-        slow_ema = calculate_ema(
-            closes,
-            slow_period
-        )
-
+        fast_ema = calculate_ema(closes, fast_period)
+        slow_ema = calculate_ema(closes, slow_period)
         last_close = closes[-1]
 
         if fast_ema is None or slow_ema is None:
@@ -1103,18 +968,10 @@ def analyze_trend_timeframe(candles, timeframe):
                 "reason": "EMA calculation unavailable"
             }
 
-        if (
-            last_close > fast_ema
-            and fast_ema > slow_ema
-        ):
+        if last_close > fast_ema and fast_ema > slow_ema:
             trend = "BUY"
-
-        elif (
-            last_close < fast_ema
-            and fast_ema < slow_ema
-        ):
+        elif last_close < fast_ema and fast_ema < slow_ema:
             trend = "SELL"
-
         else:
             trend = "NEUTRAL"
 
@@ -1139,7 +996,6 @@ def analyze_trend_timeframe(candles, timeframe):
         }
 
     except Exception as error:
-
         return {
             "trend": "UNKNOWN",
             "status": "FAILED",
@@ -1152,18 +1008,8 @@ def analyze_trend_timeframe(candles, timeframe):
 # --------------------------------------------------
 
 async def analyze_daily_chart(symbol):
-
-    candles = await get_candles(
-        "DEMO",
-        symbol,
-        "D1",
-        50
-    )
-
-    closed = closed_candles(
-        candles,
-        "D1"
-    )
+    candles = await get_candles("DEMO", symbol, "D1", 50)
+    closed = closed_candles(candles, "D1")
 
     if len(closed) < 50:
         return {
@@ -1176,11 +1022,7 @@ async def analyze_daily_chart(symbol):
         }
 
     selected = closed[-50:]
-
-    freshness = validate_candle_freshness(
-        selected,
-        "D1"
-    )
+    freshness = validate_candle_freshness(selected, "D1")
 
     if not freshness["valid"]:
         return {
@@ -1190,16 +1032,8 @@ async def analyze_daily_chart(symbol):
             "freshness": freshness
         }
 
-    trend = analyze_trend_timeframe(
-        selected,
-        "D1"
-    )
-
-    recent = analyze_last_candles(
-        selected,
-        "D1",
-        5
-    )
+    trend = analyze_trend_timeframe(selected, "D1")
+    recent = analyze_last_candles(selected, "D1", 5)
 
     return {
         "status": "SUCCESS",
@@ -1217,23 +1051,16 @@ async def analyze_daily_chart(symbol):
 # --------------------------------------------------
 
 async def analyze_multi_timeframe_trend(symbol):
-
     results = {}
 
-    scan_started = datetime.now(
-        timezone.utc
-    ).isoformat()
+    scan_started = datetime.now(timezone.utc).isoformat()
 
     for index, tf in enumerate(TIMEFRAMES):
-
         if index > 0:
-            await asyncio.sleep(
-                TIMEFRAME_SCAN_DELAY
-            )
+            await asyncio.sleep(TIMEFRAME_SCAN_DELAY)
 
         try:
             count = TIMEFRAME_CANDLE_COUNTS[tf]
-
             candles = await get_candles(
                 "DEMO",
                 symbol,
@@ -1241,15 +1068,10 @@ async def analyze_multi_timeframe_trend(symbol):
                 count
             )
 
-            analysis = analyze_trend_timeframe(
-                candles,
-                tf
-            )
-
+            analysis = analyze_trend_timeframe(candles, tf)
             results[tf] = analysis
 
         except Exception as error:
-
             error_text = str(error)
 
             results[tf] = {
@@ -1262,16 +1084,12 @@ async def analyze_multi_timeframe_trend(symbol):
                 "429" in error_text
                 or "rate limit" in error_text.lower()
             ):
-
                 for remaining_tf in TIMEFRAMES[index + 1:]:
                     results[remaining_tf] = {
                         "trend": "UNKNOWN",
                         "status": "SKIPPED",
-                        "reason": (
-                            "Exness rate limit protection"
-                        )
+                        "reason": "Exness rate limit protection"
                     }
-
                 break
 
     buy_count = sum(
@@ -1284,13 +1102,8 @@ async def analyze_multi_timeframe_trend(symbol):
         if x.get("trend") == "SELL"
     )
 
-    m15 = results.get(
-        "M15", {}
-    ).get("trend")
-
-    m5 = results.get(
-        "M5", {}
-    ).get("trend")
+    m15 = results.get("M15", {}).get("trend")
+    m5 = results.get("M5", {}).get("trend")
 
     minimum = SETTINGS["strategies"]["TREND"][
         "minimum_aligned_timeframes"
@@ -1305,7 +1118,6 @@ async def analyze_multi_timeframe_trend(symbol):
     reason = "Trend confirmation not complete"
 
     if successful_frames < len(TIMEFRAMES):
-
         reason = (
             "Incomplete or stale timeframe data. "
             "Waiting for all six timeframes."
@@ -1317,11 +1129,8 @@ async def analyze_multi_timeframe_trend(symbol):
         and m5 == "BUY"
         and buy_count > sell_count
     ):
-
         signal = "BUY"
-        reason = (
-            "Multi-timeframe bullish trend confirmed"
-        )
+        reason = "Multi-timeframe bullish trend confirmed"
 
     elif (
         sell_count >= minimum
@@ -1329,19 +1138,14 @@ async def analyze_multi_timeframe_trend(symbol):
         and m5 == "SELL"
         and sell_count > buy_count
     ):
-
         signal = "SELL"
-        reason = (
-            "Multi-timeframe bearish trend confirmed"
-        )
+        reason = "Multi-timeframe bearish trend confirmed"
 
     return {
         "signal": signal,
         "reason": reason,
         "scan_started": scan_started,
-        "scan_completed": datetime.now(
-            timezone.utc
-        ).isoformat(),
+        "scan_completed": datetime.now(timezone.utc).isoformat(),
         "scan_interval_seconds": TIMEFRAME_SCAN_DELAY,
         "scan_order": TIMEFRAMES,
         "successful_timeframes": successful_frames,
@@ -1363,34 +1167,24 @@ async def analyze_multi_timeframe_trend(symbol):
 # --------------------------------------------------
 
 def combine_strategies(trend, smc):
-
     trend_signal = trend.get("signal", "WAIT")
     smc_signal = smc.get("signal", "WAIT")
 
     final_signal = trend_signal
 
     if trend_signal == "WAIT":
-
-        reason = (
-            "Trend strategy has not confirmed an entry"
-        )
-
+        reason = "Trend strategy has not confirmed an entry"
     elif smc_signal == trend_signal:
-
         reason = (
             "Trend strategy confirmed; "
             "SMC independently agrees"
         )
-
     elif smc_signal in ("BUY", "SELL"):
-
         reason = (
             "Trend strategy confirmed independently; "
             "SMC does not agree"
         )
-
     else:
-
         reason = (
             "Trend strategy confirmed independently; "
             "SMC conditions are not required"
@@ -1421,13 +1215,9 @@ def get_lot_sequence():
 
 
 def profit_protection_preview(lot, maximum_profit):
-
     lot_key = f"{float(lot):.2f}"
 
-    triggers = SETTINGS[
-        "profit_protection"
-    ]["trigger_per_lot"]
-
+    triggers = SETTINGS["profit_protection"]["trigger_per_lot"]
     trigger = triggers.get(lot_key)
 
     if trigger is None:
@@ -1460,16 +1250,12 @@ def profit_protection_preview(lot, maximum_profit):
 
 
 def risk_preview(balance, risk_percent):
-
     risk_amount = balance * risk_percent / 100
 
     return {
         "balance": balance,
         "risk_percent": risk_percent,
-        "maximum_target_loss": round(
-            risk_amount,
-            2
-        ),
+        "maximum_target_loss": round(risk_amount, 2),
         "lot_size": None,
         "status": "FIXED_LOT_SEQUENCE",
         "note": (
@@ -1485,7 +1271,6 @@ def risk_preview(balance, risk_percent):
 
 @app.get("/")
 async def home():
-
     return {
         "application": "FOREX AI SIGNALS",
         "version": APP_VERSION,
@@ -1499,24 +1284,17 @@ async def home():
 
 @app.get("/health")
 async def health():
-
     real_checks = check_variables(REAL_VARIABLES)
     practice_checks = check_variables(PRACTICE_VARIABLES)
 
     return {
         "status": "OK",
         "version": APP_VERSION,
-        "server_time": datetime.now(
-            timezone.utc
-        ).isoformat(),
+        "server_time": datetime.now(timezone.utc).isoformat(),
         "real_variable_checks": real_checks,
         "practice_variable_checks": practice_checks,
-        "real_credentials": all(
-            real_checks.values()
-        ),
-        "practice_credentials": all(
-            practice_checks.values()
-        ),
+        "real_credentials": all(real_checks.values()),
+        "practice_credentials": all(practice_checks.values()),
         "execution": False
     }
 
@@ -1532,7 +1310,6 @@ async def settings():
 
 @app.get("/broker")
 async def real_broker():
-
     try:
         account = await connect_account("REAL")
 
@@ -1542,13 +1319,10 @@ async def real_broker():
             "account_type": "REAL",
             "permission": "READ_ONLY",
             "trading": False,
-            "account_verified": (
-                account.get("is_demo") is False
-            )
+            "account_verified": account.get("is_demo") is False
         }
 
     except Exception as error:
-
         return {
             "broker": "EXNESS",
             "connection": "FAILED",
@@ -1559,7 +1333,6 @@ async def real_broker():
 
 @app.get("/practice/broker")
 async def practice_broker():
-
     try:
         account = await connect_account("DEMO")
 
@@ -1567,15 +1340,12 @@ async def practice_broker():
             "broker": "EXNESS",
             "connection": "CONNECTED",
             "account_type": "PRACTICE",
-            "account_verified": (
-                account.get("is_demo") is True
-            ),
+            "account_verified": account.get("is_demo") is True,
             "execution": False,
             "mode": "DRY_RUN"
         }
 
     except Exception as error:
-
         return {
             "broker": "EXNESS",
             "connection": "FAILED",
@@ -1591,21 +1361,14 @@ async def practice_broker():
 
 @app.get("/practice/instrument/{symbol}")
 async def practice_instrument(symbol: str):
-
     try:
         symbol = symbol.upper()
-
         account = await connect_account("DEMO")
 
         if account.get("is_demo") is not True:
-            raise RuntimeError(
-                "Account verification failed"
-            )
+            raise RuntimeError("Account verification failed")
 
-        conditions = await get_instrument_conditions(
-            "DEMO",
-            symbol
-        )
+        conditions = await get_instrument_conditions("DEMO", symbol)
 
         return {
             "broker": "EXNESS",
@@ -1616,16 +1379,13 @@ async def practice_instrument(symbol: str):
             "lot_sequence": get_lot_sequence(),
             "lot_calculation": {
                 "status": "NOT_CALCULATED",
-                "reason": (
-                    "Monetary tick value has not been verified."
-                )
+                "reason": "Monetary tick value has not been verified."
             },
             "execution": False,
             "mode": "DRY_RUN"
         }
 
     except Exception as error:
-
         return {
             "broker": "EXNESS",
             "account": "PRACTICE",
@@ -1646,7 +1406,6 @@ async def practice_candles_endpoint(
     timeframe: str = "M5",
     count: int = 100
 ):
-
     try:
         if count < 5 or count > 500:
             raise HTTPException(
@@ -1675,6 +1434,8 @@ async def practice_candles_endpoint(
             count
         )
 
+        freshness = validate_candle_freshness(candles, timeframe)
+
         return {
             "symbol": symbol,
             "timeframe": timeframe,
@@ -1682,6 +1443,7 @@ async def practice_candles_endpoint(
             "status": "SUCCESS" if candles else "NO_CANDLES",
             "candles_count": len(candles),
             "candles": candles,
+            "freshness": freshness,
             "execution": False,
             "mode": "DRY_RUN"
         }
@@ -1690,7 +1452,6 @@ async def practice_candles_endpoint(
         raise
 
     except Exception as error:
-
         return {
             "status": "FAILED",
             "error": str(error),
@@ -1708,7 +1469,6 @@ async def candles_endpoint(
     timeframe: str = "M5",
     count: int = 100
 ):
-
     try:
         if count < 5 or count > 500:
             raise HTTPException(
@@ -1729,20 +1489,16 @@ async def candles_endpoint(
         return {
             "symbol": symbol,
             "timeframe": timeframe,
-            "status": (
-                "SUCCESS"
-                if candles
-                else "NO_CANDLES"
-            ),
+            "status": "SUCCESS" if candles else "NO_CANDLES",
             "candles_count": len(candles),
-            "candles": candles
+            "candles": candles,
+            "freshness": validate_candle_freshness(candles, timeframe)
         }
 
     except HTTPException:
         raise
 
     except Exception as error:
-
         return {
             "status": "FAILED",
             "error": str(error)
@@ -1758,7 +1514,6 @@ async def analyze_endpoint(
     symbol: str,
     timeframe: str = "M5"
 ):
-
     try:
         symbol = symbol.upper()
         timeframe = timeframe.upper()
@@ -1770,7 +1525,7 @@ async def analyze_endpoint(
             100
         )
 
-        analysis = analyze_smc(candles)
+        analysis = analyze_smc(candles, timeframe)
 
         return {
             "symbol": symbol,
@@ -1781,7 +1536,6 @@ async def analyze_endpoint(
         }
 
     except Exception as error:
-
         return {
             "symbol": symbol.upper(),
             "signal": "WAIT",
@@ -1799,17 +1553,17 @@ async def practice_analyze_endpoint(
     symbol: str,
     timeframe: str = "M5"
 ):
-
     try:
         symbol = symbol.upper()
         timeframe = timeframe.upper()
 
+        if timeframe not in TIMEFRAME_MINUTES:
+            raise RuntimeError("Unsupported timeframe")
+
         account = await connect_account("DEMO")
 
         if account.get("is_demo") is not True:
-            raise RuntimeError(
-                "Account verification failed"
-            )
+            raise RuntimeError("Account verification failed")
 
         candles = await get_candles(
             "DEMO",
@@ -1818,7 +1572,7 @@ async def practice_analyze_endpoint(
             100
         )
 
-        analysis = analyze_smc(candles)
+        analysis = analyze_smc(candles, timeframe)
 
         return {
             "symbol": symbol,
@@ -1829,13 +1583,10 @@ async def practice_analyze_endpoint(
             "analysis": analysis,
             "execution": False,
             "mode": "DRY_RUN",
-            "message": (
-                "SMC analysis only. No trading order was sent."
-            )
+            "message": "SMC analysis only. No trading order was sent."
         }
 
     except Exception as error:
-
         return {
             "symbol": symbol.upper(),
             "account": "PRACTICE",
@@ -1851,16 +1602,12 @@ async def practice_analyze_endpoint(
 
 @app.get("/practice/daily/{symbol}")
 async def practice_daily_endpoint(symbol: str):
-
     try:
         symbol = symbol.upper()
-
         account = await connect_account("DEMO")
 
         if account.get("is_demo") is not True:
-            raise RuntimeError(
-                "Account verification failed"
-            )
+            raise RuntimeError("Account verification failed")
 
         daily = await analyze_daily_chart(symbol)
 
@@ -1876,7 +1623,6 @@ async def practice_daily_endpoint(symbol: str):
         }
 
     except Exception as error:
-
         return {
             "symbol": symbol.upper(),
             "account": "PRACTICE",
@@ -1893,20 +1639,14 @@ async def practice_daily_endpoint(symbol: str):
 
 @app.get("/practice/trend/{symbol}")
 async def practice_trend_endpoint(symbol: str):
-
     try:
         symbol = symbol.upper()
-
         account = await connect_account("DEMO")
 
         if account.get("is_demo") is not True:
-            raise RuntimeError(
-                "Account verification failed"
-            )
+            raise RuntimeError("Account verification failed")
 
-        trend = await analyze_multi_timeframe_trend(
-            symbol
-        )
+        trend = await analyze_multi_timeframe_trend(symbol)
 
         return {
             "symbol": symbol,
@@ -1920,7 +1660,6 @@ async def practice_trend_endpoint(symbol: str):
         }
 
     except Exception as error:
-
         return {
             "symbol": symbol.upper(),
             "account": "PRACTICE",
@@ -1936,36 +1675,28 @@ async def practice_trend_endpoint(symbol: str):
 
 @app.get("/practice/strategy/{symbol}")
 async def practice_strategy_endpoint(symbol: str):
-
     try:
         symbol = symbol.upper()
-
         account = await connect_account("DEMO")
 
         if account.get("is_demo") is not True:
-            raise RuntimeError(
-                "Account verification failed"
-            )
+            raise RuntimeError("Account verification failed")
 
-        trend = await analyze_multi_timeframe_trend(
-            symbol
-        )
-
+        trend = await analyze_multi_timeframe_trend(symbol)
         daily = await analyze_daily_chart(symbol)
 
+        # SMC يحتاج 30 شمعة مغلقة على الأقل.
+        # طلب 32 يسمح باستبعاد الشمعة المفتوحة.
         smc_candles = await get_candles(
             "DEMO",
             symbol,
             "M5",
-            20
+            32
         )
 
-        smc = analyze_smc(smc_candles)
+        smc = analyze_smc(smc_candles, "M5")
 
-        combined = combine_strategies(
-            trend,
-            smc
-        )
+        combined = combine_strategies(trend, smc)
 
         return {
             "application": "FOREX AI SIGNALS",
@@ -1980,9 +1711,7 @@ async def practice_strategy_endpoint(symbol: str):
             "smc_is_mandatory": False,
             "lot_sequence": get_lot_sequence(),
             "basket_settings": SETTINGS["basket"],
-            "profit_protection_settings": (
-                SETTINGS["profit_protection"]
-            ),
+            "profit_protection_settings": SETTINGS["profit_protection"],
             "execution": False,
             "mode": "DRY_RUN",
             "message": (
@@ -1994,7 +1723,6 @@ async def practice_strategy_endpoint(symbol: str):
         }
 
     except Exception as error:
-
         return {
             "symbol": symbol.upper(),
             "account": "PRACTICE",
@@ -2014,7 +1742,6 @@ async def practice_profit_protection(
     lot: float = 0.02,
     maximum_profit: float = 2.0
 ):
-
     try:
         if round(lot, 2) not in (0.02, 0.03, 0.05):
             raise HTTPException(
@@ -2028,10 +1755,7 @@ async def practice_profit_protection(
                 detail="Profit cannot be negative"
             )
 
-        result = profit_protection_preview(
-            lot,
-            maximum_profit
-        )
+        result = profit_protection_preview(lot, maximum_profit)
 
         return {
             "account": "PRACTICE",
@@ -2045,7 +1769,6 @@ async def practice_profit_protection(
         raise
 
     except Exception as error:
-
         return {
             "status": "FAILED",
             "error": str(error),
@@ -2059,7 +1782,6 @@ async def practice_profit_protection(
 
 @app.get("/signal/{symbol}")
 async def signal(symbol: str):
-
     return {
         "symbol": symbol.upper(),
         "signal": "WAIT",
@@ -2078,7 +1800,6 @@ async def signal(symbol: str):
 
 @app.get("/practice/rate-limit")
 async def practice_rate_limit():
-
     remaining = max(
         0,
         int(RATE_LIMIT_UNTIL - time.time())
