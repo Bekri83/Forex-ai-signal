@@ -1,10 +1,10 @@
-
 import os
 import re
 import json
 import base64
 import hashlib
 import time
+import asyncio
 
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode, quote
@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 
 app = FastAPI(
     title="FOREX AI SIGNALS",
@@ -49,13 +49,18 @@ PRACTICE_VARIABLES = [
     "EXN_DEMO_DISCOVERY_BASE_URL"
 ]
 
+# إعدادات الاستراتيجية
+# لم يتم حذف إعدادات SMC الأصلية
+
 SETTINGS = {
     "markets": {
         "gold": ["XAUUSD"],
         "forex": "ALL_PAIRS",
         "crypto": ["BTCUSD"]
     },
+
     "timeframes": TIMEFRAMES,
+
     "analysis": [
         "LIQUIDITY",
         "BOS",
@@ -64,20 +69,61 @@ SETTINGS = {
         "FVG",
         "RETEST"
     ],
+
+    "strategies": {
+        "SMC": {
+            "enabled": True,
+            "independent": True,
+            "blocks_new_strategy": False
+        },
+
+        "TREND": {
+            "enabled": True,
+            "method": "EMA20_EMA50_MULTI_TIMEFRAME",
+            "timeframes": TIMEFRAMES,
+            "entry_confirmation": ["M15", "M5"],
+            "minimum_aligned_timeframes": 4
+        }
+    },
+
+    "basket": {
+        "enabled": True,
+        "mode": "SIMULATION_ONLY",
+        "maximum_positions": 3,
+        "lots": [0.02, 0.03, 0.05],
+        "initial_stop_loss_pips": 50,
+        "stop_adding_if_trend_reverses": True,
+        "close_basket_when_net_profit_positive": True
+    },
+
+    "profit_protection": {
+        "enabled": True,
+        "trigger_per_lot": {
+            "0.02": 2.0,
+            "0.03": 3.0,
+            "0.05": 5.0
+        },
+        "lock_fraction": 0.50,
+        "trailing_lock": True
+    },
+
     "capital": {
         "practice_balance": 1000,
         "risk_percent": 1,
         "risk_amount": 10,
-        "lot_calculation": "WAITING_FOR_VERIFIED_TICK_VALUE"
+        "lot_calculation": "FIXED_SEQUENCE"
     },
+
     "news_filter": {
         "impact": "HIGH",
         "before_minutes": 15,
         "after_minutes": 15
     },
+
     "execution": False,
     "execution_mode": "DRY_RUN"
 }
+
 
 CONNECTIONS = {
     "REAL": {
@@ -90,6 +136,10 @@ CONNECTIONS = {
     }
 }
 
+
+# --------------------------------------------------
+# ENVIRONMENT AND SECURITY
+# --------------------------------------------------
 
 def env(name):
     value = os.getenv(name)
@@ -104,9 +154,7 @@ def env(name):
 
 def check_variables(names):
     return {
-        name: bool(
-            os.environ.get(name, "").strip()
-        )
+        name: bool(os.environ.get(name, "").strip())
         for name in names
     }
 
@@ -231,6 +279,10 @@ async def exness_get(host, path, api_key, private_key):
     return response.json()
 
 
+# --------------------------------------------------
+# EXNESS ACCOUNT CONNECTION
+# --------------------------------------------------
+
 def account_object(data):
     if (
         isinstance(data, dict)
@@ -328,6 +380,10 @@ async def connect_account(kind):
     return account
 
 
+# --------------------------------------------------
+# INSTRUMENT CONDITIONS
+# --------------------------------------------------
+
 async def get_instrument_conditions(kind, symbol):
     if kind not in ("REAL", "DEMO"):
         raise RuntimeError("Invalid account type")
@@ -370,6 +426,10 @@ async def get_instrument_conditions(kind, symbol):
 
     return data
 
+
+# --------------------------------------------------
+# MARKET DATA
+# --------------------------------------------------
 
 async def get_candles(kind, symbol, timeframe, count=100):
     if timeframe not in TIMEFRAME_MINUTES:
@@ -427,6 +487,10 @@ async def get_candles(kind, symbol, timeframe, count=100):
 
     return candles
 
+
+# --------------------------------------------------
+# ORIGINAL SMC ENGINE - PRESERVED
+# --------------------------------------------------
 
 def analyze_smc(candles):
     if len(candles) < 30:
@@ -582,6 +646,268 @@ def analyze_smc(candles):
         }
 
 
+# --------------------------------------------------
+# NEW TREND ENGINE
+# SMC IS NOT REQUIRED FOR THIS ENGINE
+# --------------------------------------------------
+
+def calculate_ema(values, period):
+    if len(values) < period:
+        return None
+
+    multiplier = 2 / (period + 1)
+
+    ema = sum(values[:period]) / period
+
+    for value in values[period:]:
+        ema = (
+            value * multiplier
+            + ema * (1 - multiplier)
+        )
+
+    return ema
+
+
+def analyze_trend_timeframe(candles):
+    if len(candles) < 55:
+        return {
+            "trend": "UNKNOWN",
+            "reason": "Not enough candles"
+        }
+
+    try:
+        candles = sorted(
+            candles,
+            key=lambda x: x["time"]
+        )
+
+        closes = [
+            float(c["close"])
+            for c in candles
+        ]
+
+        ema20 = calculate_ema(closes, 20)
+        ema50 = calculate_ema(closes, 50)
+
+        last_close = closes[-1]
+
+        if ema20 is None or ema50 is None:
+            return {
+                "trend": "UNKNOWN",
+                "reason": "EMA calculation unavailable"
+            }
+
+        if (
+            last_close > ema20
+            and ema20 > ema50
+        ):
+            trend = "BUY"
+
+        elif (
+            last_close < ema20
+            and ema20 < ema50
+        ):
+            trend = "SELL"
+
+        else:
+            trend = "NEUTRAL"
+
+        return {
+            "trend": trend,
+            "close": last_close,
+            "ema20": round(ema20, 8),
+            "ema50": round(ema50, 8),
+            "last_candle_time": candles[-1]["time"]
+        }
+
+    except (
+        KeyError,
+        TypeError,
+        ValueError
+    ) as error:
+
+        return {
+            "trend": "UNKNOWN",
+            "reason": str(error)
+        }
+
+
+async def analyze_multi_timeframe_trend(symbol):
+    results = {}
+
+    async def analyze_one(tf):
+        candles = await get_candles(
+            "DEMO",
+            symbol,
+            tf,
+            100
+        )
+
+        return tf, analyze_trend_timeframe(candles)
+
+    tasks = [
+        analyze_one(tf)
+        for tf in TIMEFRAMES
+    ]
+
+    completed = await asyncio.gather(
+        *tasks,
+        return_exceptions=True
+    )
+
+    for item in completed:
+        if isinstance(item, Exception):
+            continue
+
+        tf, result = item
+        results[tf] = result
+
+    buy_count = sum(
+        1 for x in results.values()
+        if x.get("trend") == "BUY"
+    )
+
+    sell_count = sum(
+        1 for x in results.values()
+        if x.get("trend") == "SELL"
+    )
+
+    m15 = results.get("M15", {}).get("trend")
+    m5 = results.get("M5", {}).get("trend")
+
+    minimum = SETTINGS["strategies"]["TREND"][
+        "minimum_aligned_timeframes"
+    ]
+
+    signal = "WAIT"
+    reason = "Trend confirmation not complete"
+
+    if (
+        buy_count >= minimum
+        and m15 == "BUY"
+        and m5 == "BUY"
+        and buy_count > sell_count
+    ):
+        signal = "BUY"
+        reason = "Multi-timeframe bullish trend confirmed"
+
+    elif (
+        sell_count >= minimum
+        and m15 == "SELL"
+        and m5 == "SELL"
+        and sell_count > buy_count
+    ):
+        signal = "SELL"
+        reason = "Multi-timeframe bearish trend confirmed"
+
+    return {
+        "signal": signal,
+        "reason": reason,
+        "buy_timeframes": buy_count,
+        "sell_timeframes": sell_count,
+        "minimum_required": minimum,
+        "entry_confirmation": {
+            "M15": m15,
+            "M5": m5
+        },
+        "timeframes": results
+    }
+
+
+# --------------------------------------------------
+# COMBINED ANALYSIS
+# TREND CAN SIGNAL WITHOUT SMC
+# --------------------------------------------------
+
+def combine_strategies(trend, smc):
+    trend_signal = trend.get("signal", "WAIT")
+    smc_signal = smc.get("signal", "WAIT")
+
+    final_signal = trend_signal
+
+    if trend_signal == "WAIT":
+        reason = "Trend strategy has not confirmed an entry"
+
+    elif smc_signal == trend_signal:
+        reason = (
+            "Trend strategy confirmed; "
+            "SMC independently agrees"
+        )
+
+    elif smc_signal in ("BUY", "SELL"):
+        reason = (
+            "Trend strategy confirmed independently; "
+            "SMC does not agree"
+        )
+
+    else:
+        reason = (
+            "Trend strategy confirmed independently; "
+            "SMC conditions are not required"
+        )
+
+    return {
+        "signal": final_signal,
+        "reason": reason,
+        "trend_signal": trend_signal,
+        "smc_signal": smc_signal,
+        "smc_required": False,
+        "smc_agreement": (
+            smc_signal == trend_signal
+            if trend_signal in ("BUY", "SELL")
+            else False
+        ),
+        "execution": False,
+        "mode": "DRY_RUN"
+    }
+
+
+# --------------------------------------------------
+# LOT AND PROFIT PROTECTION PREVIEW
+# --------------------------------------------------
+
+def get_lot_sequence():
+    return [0.02, 0.03, 0.05]
+
+
+def profit_protection_preview(lot, maximum_profit):
+    lot_key = f"{float(lot):.2f}"
+
+    triggers = SETTINGS[
+        "profit_protection"
+    ]["trigger_per_lot"]
+
+    trigger = triggers.get(lot_key)
+
+    if trigger is None:
+        return {
+            "status": "UNSUPPORTED_LOT",
+            "lot": lot
+        }
+
+    maximum_profit = float(maximum_profit)
+
+    if maximum_profit < trigger:
+        return {
+            "status": "NOT_TRIGGERED",
+            "lot": lot,
+            "trigger_profit_usd": trigger,
+            "maximum_profit_usd": maximum_profit,
+            "locked_profit_usd": 0
+        }
+
+    locked = maximum_profit * 0.50
+
+    return {
+        "status": "PROTECTION_ACTIVE",
+        "lot": lot,
+        "trigger_profit_usd": trigger,
+        "maximum_profit_usd": round(maximum_profit, 2),
+        "locked_profit_usd": round(locked, 2),
+        "rule": "50_PERCENT_OF_MAXIMUM_PROFIT"
+    }
+
+
 def risk_preview(balance, risk_percent):
     risk_amount = balance * risk_percent / 100
 
@@ -593,13 +919,17 @@ def risk_preview(balance, risk_percent):
             2
         ),
         "lot_size": None,
-        "status": "WAITING_FOR_VERIFIED_TICK_VALUE",
+        "status": "FIXED_LOT_SEQUENCE",
         "note": (
-            "Lot calculation is disabled until verified "
-            "tick value and contract specifications are available."
+            "The configured sequence is 0.02, 0.03, 0.05. "
+            "No automatic order is sent."
         )
     }
 
+
+# --------------------------------------------------
+# GENERAL ENDPOINTS
+# --------------------------------------------------
 
 @app.get("/")
 async def home():
@@ -641,6 +971,10 @@ async def health():
 async def settings():
     return SETTINGS
 
+
+# --------------------------------------------------
+# BROKER ENDPOINTS
+# --------------------------------------------------
 
 @app.get("/broker")
 async def real_broker():
@@ -693,6 +1027,10 @@ async def practice_broker():
         }
 
 
+# --------------------------------------------------
+# INSTRUMENT ENDPOINT
+# --------------------------------------------------
+
 @app.get("/practice/instrument/{symbol}")
 async def practice_instrument(symbol: str):
     try:
@@ -716,12 +1054,11 @@ async def practice_instrument(symbol: str):
             "account_verified": True,
             "symbol": symbol,
             "instrument_conditions": conditions,
+            "lot_sequence": get_lot_sequence(),
             "lot_calculation": {
                 "status": "NOT_CALCULATED",
-                "lot_size": None,
                 "reason": (
-                    "Instrument conditions alone do not "
-                    "confirm monetary tick value."
+                    "Monetary tick value has not been verified."
                 )
             },
             "execution": False,
@@ -738,6 +1075,63 @@ async def practice_instrument(symbol: str):
             "error": str(error)
         }
 
+
+# --------------------------------------------------
+# CANDLE ENDPOINT
+# --------------------------------------------------
+
+@app.get("/practice/candles/{symbol}")
+async def practice_candles_endpoint(
+    symbol: str,
+    timeframe: str = "M5",
+    count: int = 100
+):
+    try:
+        if count < 30 or count > 500:
+            raise HTTPException(
+                status_code=400,
+                detail="Count must be between 30 and 500"
+            )
+
+        symbol = symbol.upper()
+        timeframe = timeframe.upper()
+
+        account = await connect_account("DEMO")
+
+        if account.get("is_demo") is not True:
+            raise RuntimeError("DEMO verification failed")
+
+        candles = await get_candles(
+            "DEMO",
+            symbol,
+            timeframe,
+            count
+        )
+
+        return {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "account": "PRACTICE",
+            "status": "SUCCESS" if candles else "NO_CANDLES",
+            "candles_count": len(candles),
+            "candles": candles,
+            "execution": False
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+        return {
+            "status": "FAILED",
+            "error": str(error),
+            "execution": False
+        }
+
+
+# --------------------------------------------------
+# ORIGINAL REAL ANALYSIS ENDPOINTS
+# --------------------------------------------------
 
 @app.get("/candles/{symbol}")
 async def candles_endpoint(
@@ -819,6 +1213,10 @@ async def analyze_endpoint(
         }
 
 
+# --------------------------------------------------
+# PRACTICE SMC ENDPOINT
+# --------------------------------------------------
+
 @app.get("/practice/analyze/{symbol}")
 async def practice_analyze_endpoint(
     symbol: str,
@@ -844,19 +1242,17 @@ async def practice_analyze_endpoint(
 
         analysis = analyze_smc(candles)
 
-        capital = risk_preview(1000, 1)
-
         return {
             "symbol": symbol,
             "timeframe": timeframe,
             "account": "PRACTICE",
             "account_verified": True,
+            "strategy": "SMC",
             "analysis": analysis,
-            "risk_management": capital,
             "execution": False,
             "mode": "DRY_RUN",
             "message": (
-                "Analysis only. No trading order was sent."
+                "SMC analysis only. No trading order was sent."
             )
         }
 
@@ -870,11 +1266,185 @@ async def practice_analyze_endpoint(
         }
 
 
+# --------------------------------------------------
+# NEW INDEPENDENT TREND ENDPOINT
+# --------------------------------------------------
+
+@app.get("/practice/trend/{symbol}")
+async def practice_trend_endpoint(symbol: str):
+    try:
+        symbol = symbol.upper()
+
+        account = await connect_account("DEMO")
+
+        if account.get("is_demo") is not True:
+            raise RuntimeError(
+                "Account verification failed"
+            )
+
+        trend = await analyze_multi_timeframe_trend(
+            symbol
+        )
+
+        return {
+            "symbol": symbol,
+            "account": "PRACTICE",
+            "account_verified": True,
+            "strategy": "MULTI_TIMEFRAME_TREND",
+            "analysis": trend,
+            "smc_required": False,
+            "execution": False,
+            "mode": "DRY_RUN"
+        }
+
+    except Exception as error:
+        return {
+            "symbol": symbol.upper(),
+            "account": "PRACTICE",
+            "signal": "WAIT",
+            "execution": False,
+            "error": str(error)
+        }
+
+
+# --------------------------------------------------
+# COMBINED STRATEGY ENDPOINT
+# --------------------------------------------------
+
+@app.get("/practice/strategy/{symbol}")
+async def practice_strategy_endpoint(symbol: str):
+    try:
+        symbol = symbol.upper()
+
+        account = await connect_account("DEMO")
+
+        if account.get("is_demo") is not True:
+            raise RuntimeError(
+                "Account verification failed"
+            )
+
+        # الاتجاه الجديد مستقل عن SMC
+        trend = await analyze_multi_timeframe_trend(
+            symbol
+        )
+
+        # تحليل SMC على M5 بصورة مستقلة
+        smc_candles = await get_candles(
+            "DEMO",
+            symbol,
+            "M5",
+            100
+        )
+
+        smc = analyze_smc(smc_candles)
+
+        combined = combine_strategies(
+            trend,
+            smc
+        )
+
+        return {
+            "application": "FOREX AI SIGNALS",
+            "version": APP_VERSION,
+            "symbol": symbol,
+            "account": "PRACTICE",
+            "account_verified": True,
+
+            "final_signal": combined,
+
+            "trend_strategy": trend,
+
+            "smc_strategy": smc,
+
+            "smc_is_mandatory": False,
+
+            "lot_sequence": get_lot_sequence(),
+
+            "basket_settings": SETTINGS["basket"],
+
+            "profit_protection_settings": (
+                SETTINGS["profit_protection"]
+            ),
+
+            "execution": False,
+            "mode": "DRY_RUN",
+
+            "message": (
+                "Trend strategy works independently. "
+                "SMC is preserved as a separate confirmation system. "
+                "No trading order was sent."
+            )
+        }
+
+    except Exception as error:
+        return {
+            "symbol": symbol.upper(),
+            "account": "PRACTICE",
+            "signal": "WAIT",
+            "execution": False,
+            "mode": "DRY_RUN",
+            "error": str(error)
+        }
+
+
+# --------------------------------------------------
+# PROFIT PROTECTION CALCULATOR
+# --------------------------------------------------
+
+@app.get("/practice/profit-protection")
+async def practice_profit_protection(
+    lot: float = 0.02,
+    maximum_profit: float = 2.0
+):
+    try:
+        if lot not in (0.02, 0.03, 0.05):
+            raise HTTPException(
+                status_code=400,
+                detail="Allowed lots: 0.02, 0.03, 0.05"
+            )
+
+        if maximum_profit < 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Profit cannot be negative"
+            )
+
+        result = profit_protection_preview(
+            lot,
+            maximum_profit
+        )
+
+        return {
+            "account": "PRACTICE",
+            "lot": lot,
+            "profit_protection": result,
+            "execution": False,
+            "mode": "DRY_RUN"
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+        return {
+            "status": "FAILED",
+            "error": str(error),
+            "execution": False
+        }
+
+
+# --------------------------------------------------
+# SIGNAL ENDPOINT
+# --------------------------------------------------
+
 @app.get("/signal/{symbol}")
 async def signal(symbol: str):
     return {
         "symbol": symbol.upper(),
         "signal": "WAIT",
-        "reason": "Use /analyze/{symbol} for market analysis",
+        "reason": (
+            "Use /practice/strategy/{symbol} "
+            "for combined DEMO analysis."
+        ),
         "execution": False
     }
