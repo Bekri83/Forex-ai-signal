@@ -1,3 +1,4 @@
+
 import os
 import re
 import json
@@ -16,7 +17,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.9.0"
 
 app = FastAPI(
     title="FOREX AI SIGNALS",
@@ -49,8 +50,9 @@ PRACTICE_VARIABLES = [
     "EXN_DEMO_DISCOVERY_BASE_URL"
 ]
 
-# إعدادات الاستراتيجية
-# لم يتم حذف إعدادات SMC الأصلية
+# --------------------------------------------------
+# SETTINGS
+# --------------------------------------------------
 
 SETTINGS = {
     "markets": {
@@ -125,6 +127,10 @@ SETTINGS = {
 }
 
 
+# --------------------------------------------------
+# CONNECTIONS AND CACHE
+# --------------------------------------------------
+
 CONNECTIONS = {
     "REAL": {
         "access_point": None,
@@ -134,6 +140,26 @@ CONNECTIONS = {
         "access_point": None,
         "account": None
     }
+}
+
+# الفاصل بين طلبات الإطارات
+TIMEFRAME_SCAN_DELAY = 3
+
+# مدة إيقاف الطلبات عند تجاوز حدود Exness
+RATE_LIMIT_UNTIL = 0
+
+# تخزين بيانات الشموع
+CANDLE_CACHE = {}
+
+# مدة الاحتفاظ بالبيانات المخزنة حسب الإطار
+CANDLE_CACHE_TTL = {
+    "M5": 30,
+    "M15": 60,
+    "H1": 300,
+    "H4": 900,
+    "D1": 1800,
+    "W1": 3600,
+    "MN1": 7200
 }
 
 
@@ -253,7 +279,24 @@ def signed_headers(api_key, private_key, path):
     }
 
 
+# --------------------------------------------------
+# EXNESS HTTP WITH RATE LIMIT PROTECTION
+# --------------------------------------------------
+
 async def exness_get(host, path, api_key, private_key):
+
+    global RATE_LIMIT_UNTIL
+
+    now = time.time()
+
+    if now < RATE_LIMIT_UNTIL:
+        remaining = int(RATE_LIMIT_UNTIL - now) + 1
+
+        raise RuntimeError(
+            "Exness rate limit cooldown: "
+            f"wait {remaining} seconds"
+        )
+
     headers = signed_headers(
         api_key,
         private_key,
@@ -268,6 +311,28 @@ async def exness_get(host, path, api_key, private_key):
         response = await client.get(
             host.rstrip("/") + path,
             headers=headers
+        )
+
+    if response.status_code == 429:
+
+        retry_after = response.headers.get(
+            "Retry-After"
+        )
+
+        try:
+            wait_seconds = int(retry_after)
+        except (TypeError, ValueError):
+            wait_seconds = 60
+
+        wait_seconds = max(wait_seconds, 60)
+
+        RATE_LIMIT_UNTIL = (
+            time.time() + wait_seconds
+        )
+
+        raise RuntimeError(
+            "Exness HTTP 429: REQUEST_RATE_LIMIT. "
+            f"Requests paused for {wait_seconds} seconds."
         )
 
     if response.status_code != 200:
@@ -304,6 +369,7 @@ def account_prefix(kind):
 
 
 async def connect_account(kind):
+
     if kind not in ("REAL", "DEMO"):
         raise RuntimeError("Invalid account type")
 
@@ -385,6 +451,7 @@ async def connect_account(kind):
 # --------------------------------------------------
 
 async def get_instrument_conditions(kind, symbol):
+
     if kind not in ("REAL", "DEMO"):
         raise RuntimeError("Invalid account type")
 
@@ -428,18 +495,49 @@ async def get_instrument_conditions(kind, symbol):
 
 
 # --------------------------------------------------
-# MARKET DATA
+# MARKET DATA WITH CANDLE CACHE
 # --------------------------------------------------
 
-async def get_candles(kind, symbol, timeframe, count=100):
+async def get_candles(
+    kind,
+    symbol,
+    timeframe,
+    count=100
+):
+
     if timeframe not in TIMEFRAME_MINUTES:
         raise RuntimeError("Unsupported timeframe")
+
+    if kind not in ("REAL", "DEMO"):
+        raise RuntimeError("Invalid account type")
 
     if not re.fullmatch(
         r"[A-Z0-9_]{3,20}",
         symbol
     ):
         raise RuntimeError("Invalid symbol")
+
+    cache_key = (
+        kind,
+        symbol,
+        timeframe,
+        count
+    )
+
+    now = time.time()
+
+    cached = CANDLE_CACHE.get(cache_key)
+
+    ttl = CANDLE_CACHE_TTL.get(
+        timeframe,
+        30
+    )
+
+    if cached:
+        age = now - cached["timestamp"]
+
+        if age < ttl:
+            return cached["candles"]
 
     prefix = account_prefix(kind)
 
@@ -485,6 +583,11 @@ async def get_candles(kind, symbol, timeframe, count=100):
     if not isinstance(candles, list):
         raise RuntimeError("Invalid candle response")
 
+    CANDLE_CACHE[cache_key] = {
+        "timestamp": time.time(),
+        "candles": candles
+    }
+
     return candles
 
 
@@ -493,6 +596,7 @@ async def get_candles(kind, symbol, timeframe, count=100):
 # --------------------------------------------------
 
 def analyze_smc(candles):
+
     if len(candles) < 30:
         return {
             "signal": "WAIT",
@@ -647,11 +751,11 @@ def analyze_smc(candles):
 
 
 # --------------------------------------------------
-# NEW TREND ENGINE
-# SMC IS NOT REQUIRED FOR THIS ENGINE
+# TREND ENGINE
 # --------------------------------------------------
 
 def calculate_ema(values, period):
+
     if len(values) < period:
         return None
 
@@ -669,6 +773,7 @@ def calculate_ema(values, period):
 
 
 def analyze_trend_timeframe(candles):
+
     if len(candles) < 55:
         return {
             "trend": "UNKNOWN",
@@ -732,35 +837,70 @@ def analyze_trend_timeframe(candles):
         }
 
 
+# --------------------------------------------------
+# SEQUENTIAL MULTI-TIMEFRAME ANALYSIS
+# ONE TIMEFRAME EVERY 3 SECONDS
+# --------------------------------------------------
+
 async def analyze_multi_timeframe_trend(symbol):
+
     results = {}
 
-    async def analyze_one(tf):
-        candles = await get_candles(
-            "DEMO",
-            symbol,
-            tf,
-            100
-        )
+    scan_started = datetime.now(
+        timezone.utc
+    ).isoformat()
 
-        return tf, analyze_trend_timeframe(candles)
+    for index, tf in enumerate(TIMEFRAMES):
 
-    tasks = [
-        analyze_one(tf)
-        for tf in TIMEFRAMES
-    ]
+        if index > 0:
+            await asyncio.sleep(
+                TIMEFRAME_SCAN_DELAY
+            )
 
-    completed = await asyncio.gather(
-        *tasks,
-        return_exceptions=True
-    )
+        try:
+            candles = await get_candles(
+                "DEMO",
+                symbol,
+                tf,
+                100
+            )
 
-    for item in completed:
-        if isinstance(item, Exception):
-            continue
+            analysis = analyze_trend_timeframe(
+                candles
+            )
 
-        tf, result = item
-        results[tf] = result
+            results[tf] = {
+                **analysis,
+                "status": "SUCCESS",
+                "candles_count": len(candles),
+                "scan_interval_seconds": 3
+            }
+
+        except Exception as error:
+
+            error_text = str(error)
+
+            results[tf] = {
+                "trend": "UNKNOWN",
+                "status": "FAILED",
+                "reason": error_text
+            }
+
+            if (
+                "429" in error_text
+                or "rate limit" in error_text.lower()
+            ):
+
+                for remaining_tf in TIMEFRAMES[index + 1:]:
+                    results[remaining_tf] = {
+                        "trend": "UNKNOWN",
+                        "status": "SKIPPED",
+                        "reason": (
+                            "Exness rate limit protection"
+                        )
+                    }
+
+                break
 
     buy_count = sum(
         1 for x in results.values()
@@ -772,24 +912,44 @@ async def analyze_multi_timeframe_trend(symbol):
         if x.get("trend") == "SELL"
     )
 
-    m15 = results.get("M15", {}).get("trend")
-    m5 = results.get("M5", {}).get("trend")
+    m15 = results.get(
+        "M15", {}
+    ).get("trend")
+
+    m5 = results.get(
+        "M5", {}
+    ).get("trend")
 
     minimum = SETTINGS["strategies"]["TREND"][
         "minimum_aligned_timeframes"
     ]
 
+    successful_frames = sum(
+        1 for x in results.values()
+        if x.get("status") == "SUCCESS"
+    )
+
     signal = "WAIT"
     reason = "Trend confirmation not complete"
 
-    if (
+    if successful_frames < len(TIMEFRAMES):
+
+        reason = (
+            "Incomplete timeframe analysis. "
+            "Waiting for all seven timeframes."
+        )
+
+    elif (
         buy_count >= minimum
         and m15 == "BUY"
         and m5 == "BUY"
         and buy_count > sell_count
     ):
+
         signal = "BUY"
-        reason = "Multi-timeframe bullish trend confirmed"
+        reason = (
+            "Multi-timeframe bullish trend confirmed"
+        )
 
     elif (
         sell_count >= minimum
@@ -797,50 +957,79 @@ async def analyze_multi_timeframe_trend(symbol):
         and m5 == "SELL"
         and sell_count > buy_count
     ):
+
         signal = "SELL"
-        reason = "Multi-timeframe bearish trend confirmed"
+        reason = (
+            "Multi-timeframe bearish trend confirmed"
+        )
 
     return {
         "signal": signal,
         "reason": reason,
+
+        "scan_started": scan_started,
+
+        "scan_completed": datetime.now(
+            timezone.utc
+        ).isoformat(),
+
+        "scan_interval_seconds": 3,
+
+        "scan_order": TIMEFRAMES,
+
+        "successful_timeframes": successful_frames,
+
+        "total_timeframes": len(TIMEFRAMES),
+
         "buy_timeframes": buy_count,
+
         "sell_timeframes": sell_count,
+
         "minimum_required": minimum,
+
         "entry_confirmation": {
             "M15": m15,
             "M5": m5
         },
+
         "timeframes": results
     }
 
 
 # --------------------------------------------------
 # COMBINED ANALYSIS
-# TREND CAN SIGNAL WITHOUT SMC
+# TREND DOES NOT REQUIRE SMC
 # --------------------------------------------------
 
 def combine_strategies(trend, smc):
+
     trend_signal = trend.get("signal", "WAIT")
     smc_signal = smc.get("signal", "WAIT")
 
     final_signal = trend_signal
 
     if trend_signal == "WAIT":
-        reason = "Trend strategy has not confirmed an entry"
+
+        reason = (
+            "Trend strategy has not confirmed an entry"
+        )
 
     elif smc_signal == trend_signal:
+
         reason = (
             "Trend strategy confirmed; "
             "SMC independently agrees"
         )
 
     elif smc_signal in ("BUY", "SELL"):
+
         reason = (
             "Trend strategy confirmed independently; "
             "SMC does not agree"
         )
 
     else:
+
         reason = (
             "Trend strategy confirmed independently; "
             "SMC conditions are not required"
@@ -871,6 +1060,7 @@ def get_lot_sequence():
 
 
 def profit_protection_preview(lot, maximum_profit):
+
     lot_key = f"{float(lot):.2f}"
 
     triggers = SETTINGS[
@@ -909,6 +1099,7 @@ def profit_protection_preview(lot, maximum_profit):
 
 
 def risk_preview(balance, risk_percent):
+
     risk_amount = balance * risk_percent / 100
 
     return {
@@ -933,6 +1124,7 @@ def risk_preview(balance, risk_percent):
 
 @app.get("/")
 async def home():
+
     return {
         "application": "FOREX AI SIGNALS",
         "version": APP_VERSION,
@@ -946,6 +1138,7 @@ async def home():
 
 @app.get("/health")
 async def health():
+
     real_checks = check_variables(REAL_VARIABLES)
     practice_checks = check_variables(PRACTICE_VARIABLES)
 
@@ -978,6 +1171,7 @@ async def settings():
 
 @app.get("/broker")
 async def real_broker():
+
     try:
         account = await connect_account("REAL")
 
@@ -993,6 +1187,7 @@ async def real_broker():
         }
 
     except Exception as error:
+
         return {
             "broker": "EXNESS",
             "connection": "FAILED",
@@ -1003,6 +1198,7 @@ async def real_broker():
 
 @app.get("/practice/broker")
 async def practice_broker():
+
     try:
         account = await connect_account("DEMO")
 
@@ -1018,6 +1214,7 @@ async def practice_broker():
         }
 
     except Exception as error:
+
         return {
             "broker": "EXNESS",
             "connection": "FAILED",
@@ -1033,6 +1230,7 @@ async def practice_broker():
 
 @app.get("/practice/instrument/{symbol}")
 async def practice_instrument(symbol: str):
+
     try:
         symbol = symbol.upper()
 
@@ -1066,6 +1264,7 @@ async def practice_instrument(symbol: str):
         }
 
     except Exception as error:
+
         return {
             "broker": "EXNESS",
             "account": "PRACTICE",
@@ -1077,7 +1276,7 @@ async def practice_instrument(symbol: str):
 
 
 # --------------------------------------------------
-# CANDLE ENDPOINT
+# PRACTICE CANDLE ENDPOINT
 # --------------------------------------------------
 
 @app.get("/practice/candles/{symbol}")
@@ -1086,6 +1285,7 @@ async def practice_candles_endpoint(
     timeframe: str = "M5",
     count: int = 100
 ):
+
     try:
         if count < 30 or count > 500:
             raise HTTPException(
@@ -1115,13 +1315,15 @@ async def practice_candles_endpoint(
             "status": "SUCCESS" if candles else "NO_CANDLES",
             "candles_count": len(candles),
             "candles": candles,
-            "execution": False
+            "execution": False,
+            "mode": "DRY_RUN"
         }
 
     except HTTPException:
         raise
 
     except Exception as error:
+
         return {
             "status": "FAILED",
             "error": str(error),
@@ -1139,6 +1341,7 @@ async def candles_endpoint(
     timeframe: str = "M5",
     count: int = 100
 ):
+
     try:
         if count < 30 or count > 500:
             raise HTTPException(
@@ -1172,6 +1375,7 @@ async def candles_endpoint(
         raise
 
     except Exception as error:
+
         return {
             "status": "FAILED",
             "error": str(error)
@@ -1183,6 +1387,7 @@ async def analyze_endpoint(
     symbol: str,
     timeframe: str = "M5"
 ):
+
     try:
         symbol = symbol.upper()
         timeframe = timeframe.upper()
@@ -1205,6 +1410,7 @@ async def analyze_endpoint(
         }
 
     except Exception as error:
+
         return {
             "symbol": symbol.upper(),
             "signal": "WAIT",
@@ -1222,6 +1428,7 @@ async def practice_analyze_endpoint(
     symbol: str,
     timeframe: str = "M5"
 ):
+
     try:
         symbol = symbol.upper()
         timeframe = timeframe.upper()
@@ -1257,6 +1464,7 @@ async def practice_analyze_endpoint(
         }
 
     except Exception as error:
+
         return {
             "symbol": symbol.upper(),
             "account": "PRACTICE",
@@ -1267,11 +1475,12 @@ async def practice_analyze_endpoint(
 
 
 # --------------------------------------------------
-# NEW INDEPENDENT TREND ENDPOINT
+# INDEPENDENT TREND ENDPOINT
 # --------------------------------------------------
 
 @app.get("/practice/trend/{symbol}")
 async def practice_trend_endpoint(symbol: str):
+
     try:
         symbol = symbol.upper()
 
@@ -1298,6 +1507,7 @@ async def practice_trend_endpoint(symbol: str):
         }
 
     except Exception as error:
+
         return {
             "symbol": symbol.upper(),
             "account": "PRACTICE",
@@ -1313,6 +1523,7 @@ async def practice_trend_endpoint(symbol: str):
 
 @app.get("/practice/strategy/{symbol}")
 async def practice_strategy_endpoint(symbol: str):
+
     try:
         symbol = symbol.upper()
 
@@ -1323,12 +1534,13 @@ async def practice_strategy_endpoint(symbol: str):
                 "Account verification failed"
             )
 
-        # الاتجاه الجديد مستقل عن SMC
+        # تحليل الاتجاه بالتتابع
         trend = await analyze_multi_timeframe_trend(
             symbol
         )
 
-        # تحليل SMC على M5 بصورة مستقلة
+        # تحليل SMC بصورة مستقلة
+        # يستفيد من ذاكرة M5 إذا كانت البيانات مخزنة
         smc_candles = await get_candles(
             "DEMO",
             symbol,
@@ -1377,6 +1589,7 @@ async def practice_strategy_endpoint(symbol: str):
         }
 
     except Exception as error:
+
         return {
             "symbol": symbol.upper(),
             "account": "PRACTICE",
@@ -1396,8 +1609,9 @@ async def practice_profit_protection(
     lot: float = 0.02,
     maximum_profit: float = 2.0
 ):
+
     try:
-        if lot not in (0.02, 0.03, 0.05):
+        if round(lot, 2) not in (0.02, 0.03, 0.05):
             raise HTTPException(
                 status_code=400,
                 detail="Allowed lots: 0.02, 0.03, 0.05"
@@ -1426,6 +1640,7 @@ async def practice_profit_protection(
         raise
 
     except Exception as error:
+
         return {
             "status": "FAILED",
             "error": str(error),
@@ -1439,6 +1654,7 @@ async def practice_profit_protection(
 
 @app.get("/signal/{symbol}")
 async def signal(symbol: str):
+
     return {
         "symbol": symbol.upper(),
         "signal": "WAIT",
@@ -1446,5 +1662,28 @@ async def signal(symbol: str):
             "Use /practice/strategy/{symbol} "
             "for combined DEMO analysis."
         ),
-        "execution": False
+        "execution": False,
+        "mode": "DRY_RUN"
+    }
+
+
+# --------------------------------------------------
+# RATE LIMIT STATUS
+# --------------------------------------------------
+
+@app.get("/practice/rate-limit")
+async def practice_rate_limit():
+
+    remaining = max(
+        0,
+        int(RATE_LIMIT_UNTIL - time.time())
+    )
+
+    return {
+        "account": "PRACTICE",
+        "rate_limit_active": remaining > 0,
+        "remaining_wait_seconds": remaining,
+        "scan_interval_seconds": TIMEFRAME_SCAN_DELAY,
+        "execution": False,
+        "mode": "DRY_RUN"
     }
