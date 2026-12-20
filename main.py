@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 
-APP_VERSION = "1.11.0"
+APP_VERSION = "1.12.0"
 
 app = FastAPI(title="FOREX AI SIGNALS", version=APP_VERSION)
 
@@ -90,10 +90,13 @@ SETTINGS = {
         },
         "TREND": {
             "enabled": True,
-            "method": "EMA_MULTI_TIMEFRAME",
+            "method": "MAIN_TREND_WITH_ENTRY_CONFIRMATION",
             "timeframes": TIMEFRAMES,
+            "main_direction_timeframes": ["W1", "D1"],
             "entry_confirmation": ["M15", "M5"],
-            "minimum_aligned_timeframes": 4
+            "monitoring_timeframes": ["H4", "H1"],
+            "require_main_trend_agreement": True,
+            "require_entry_confirmation": True
         }
     },
     "candle_analysis": {
@@ -586,7 +589,6 @@ async def get_candles(kind, symbol, timeframe, count=100):
     if not isinstance(count, int) or count < 1 or count > 500:
         raise RuntimeError("Candle count must be between 1 and 500")
 
-    # نطلب شموعًا إضافية حتى نستبعد الشمعة المفتوحة.
     request_count = count + 2
 
     cache_key = (kind, symbol, timeframe, request_count)
@@ -595,7 +597,6 @@ async def get_candles(kind, symbol, timeframe, count=100):
     cached = CANDLE_CACHE.get(cache_key)
     ttl = CANDLE_CACHE_TTL.get(timeframe, 30)
 
-    # لا نعيد استخدام بيانات قديمة حتى لو لم تنتهِ مدة الكاش.
     if cached:
         cache_age = now_epoch - cached["timestamp"]
         cached_candles = cached["candles"]
@@ -616,8 +617,6 @@ async def get_candles(kind, symbol, timeframe, count=100):
 
     await connect_account(kind)
 
-    # Exness: count سالب يعني جلب الشموع السابقة من وقت from.
-    # from قريب من الوقت الحالي حتى لا نبدأ من تاريخ قديم.
     from_time = datetime.now(timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
@@ -659,7 +658,6 @@ async def get_candles(kind, symbol, timeframe, count=100):
             "Exness returned no valid OHLC candles"
         )
 
-    # لا نخزن بيانات غير صالحة أو قديمة في الكاش.
     freshness = validate_candle_freshness(candles, timeframe)
 
     if freshness.get("valid"):
@@ -1047,7 +1045,12 @@ async def analyze_daily_chart(symbol):
 
 
 # --------------------------------------------------
-# SEQUENTIAL MULTI-TIMEFRAME ANALYSIS
+# MAIN TREND WITH ENTRY CONFIRMATION
+#
+# W1 + D1 = MAIN MARKET DIRECTION
+# M15 + M5 = ENTRY CONFIRMATION
+# H4 + H1 = MONITORING ONLY
+# SMC IS INDEPENDENT
 # --------------------------------------------------
 
 async def analyze_multi_timeframe_trend(symbol):
@@ -1061,6 +1064,7 @@ async def analyze_multi_timeframe_trend(symbol):
 
         try:
             count = TIMEFRAME_CANDLE_COUNTS[tf]
+
             candles = await get_candles(
                 "DEMO",
                 symbol,
@@ -1092,6 +1096,33 @@ async def analyze_multi_timeframe_trend(symbol):
                     }
                 break
 
+    # Main direction
+    w1 = results.get("W1", {}).get("trend")
+    d1 = results.get("D1", {}).get("trend")
+
+    # Entry confirmation
+    m15 = results.get("M15", {}).get("trend")
+    m5 = results.get("M5", {}).get("trend")
+
+    # Monitoring only
+    h4 = results.get("H4", {}).get("trend")
+    h1 = results.get("H1", {}).get("trend")
+
+    # Only W1, D1, M15 and M5 are required for entry.
+    # H4 and H1 do not block the entry decision.
+    core_timeframes = ["W1", "D1", "M15", "M5"]
+
+    core_data_valid = all(
+        results.get(tf, {}).get("status") == "SUCCESS"
+        and results.get(tf, {}).get("freshness", {}).get("valid") is True
+        for tf in core_timeframes
+    )
+
+    successful_frames = sum(
+        1 for x in results.values()
+        if x.get("status") == "SUCCESS"
+    )
+
     buy_count = sum(
         1 for x in results.values()
         if x.get("trend") == "BUY"
@@ -1102,61 +1133,87 @@ async def analyze_multi_timeframe_trend(symbol):
         if x.get("trend") == "SELL"
     )
 
-    m15 = results.get("M15", {}).get("trend")
-    m5 = results.get("M5", {}).get("trend")
-
-    minimum = SETTINGS["strategies"]["TREND"][
-        "minimum_aligned_timeframes"
-    ]
-
-    successful_frames = sum(
-        1 for x in results.values()
-        if x.get("status") == "SUCCESS"
-    )
-
+    main_direction = "NEUTRAL"
     signal = "WAIT"
-    reason = "Trend confirmation not complete"
 
-    if successful_frames < len(TIMEFRAMES):
+    if not core_data_valid:
         reason = (
-            "Incomplete or stale timeframe data. "
-            "Waiting for all six timeframes."
+            "Core timeframe data incomplete or stale. "
+            "Waiting for valid W1, D1, M15 and M5 data."
         )
 
-    elif (
-        buy_count >= minimum
-        and m15 == "BUY"
-        and m5 == "BUY"
-        and buy_count > sell_count
-    ):
-        signal = "BUY"
-        reason = "Multi-timeframe bullish trend confirmed"
+    elif w1 not in ("BUY", "SELL") or d1 not in ("BUY", "SELL"):
+        reason = (
+            "Main market direction is unclear. "
+            "W1 and D1 must both confirm BUY or SELL."
+        )
 
-    elif (
-        sell_count >= minimum
-        and m15 == "SELL"
-        and m5 == "SELL"
-        and sell_count > buy_count
-    ):
-        signal = "SELL"
-        reason = "Multi-timeframe bearish trend confirmed"
+    elif w1 != d1:
+        reason = (
+            "W1 and D1 disagree. "
+            "No entry until the main market direction is aligned."
+        )
+
+    else:
+        main_direction = w1
+
+        if m15 != main_direction or m5 != main_direction:
+            reason = (
+                f"Main direction is {main_direction}, "
+                "but M15 and M5 have not both confirmed it."
+            )
+
+        else:
+            signal = main_direction
+            reason = (
+                f"Main market direction confirmed: {main_direction}. "
+                "W1 and D1 agree, and M15 and M5 confirm entry."
+            )
 
     return {
         "signal": signal,
         "reason": reason,
+
+        "strategy_method": "MAIN_TREND_WITH_ENTRY_CONFIRMATION",
+
         "scan_started": scan_started,
         "scan_completed": datetime.now(timezone.utc).isoformat(),
         "scan_interval_seconds": TIMEFRAME_SCAN_DELAY,
         "scan_order": TIMEFRAMES,
+
         "successful_timeframes": successful_frames,
         "total_timeframes": len(TIMEFRAMES),
+
         "buy_timeframes": buy_count,
         "sell_timeframes": sell_count,
-        "minimum_required": minimum,
+
+        "core_data_valid": core_data_valid,
+
+        "main_market_direction": {
+            "W1": w1,
+            "D1": d1,
+            "confirmed_direction": main_direction,
+            "agreement": (
+                w1 == d1 and w1 in ("BUY", "SELL")
+            )
+        },
+
         "entry_confirmation": {
             "M15": m15,
-            "M5": m5
+            "M5": m5,
+            "confirmed": (
+                m15 == main_direction
+                and m5 == main_direction
+                and main_direction in ("BUY", "SELL")
+            )
         },
+
+        "monitoring_timeframes": {
+            "H4": h4,
+            "H1": h1,
+            "affect_entry_decision": False
+        },
+
         "timeframes": results
     }
 
@@ -1652,7 +1709,7 @@ async def practice_trend_endpoint(symbol: str):
             "symbol": symbol,
             "account": "PRACTICE",
             "account_verified": True,
-            "strategy": "MULTI_TIMEFRAME_TREND",
+            "strategy": "MAIN_TREND_WITH_ENTRY_CONFIRMATION",
             "analysis": trend,
             "smc_required": False,
             "execution": False,
@@ -1685,8 +1742,8 @@ async def practice_strategy_endpoint(symbol: str):
         trend = await analyze_multi_timeframe_trend(symbol)
         daily = await analyze_daily_chart(symbol)
 
-        # SMC يحتاج 30 شمعة مغلقة على الأقل.
-        # طلب 32 يسمح باستبعاد الشمعة المفتوحة.
+        # SMC needs at least 30 closed candles.
+        # Request 32 to allow excluding the currently open candle.
         smc_candles = await get_candles(
             "DEMO",
             symbol,
@@ -1715,9 +1772,10 @@ async def practice_strategy_endpoint(symbol: str):
             "execution": False,
             "mode": "DRY_RUN",
             "message": (
-                "Trend strategy works independently. "
-                "Daily chart and recent closed candles are analyzed. "
-                "SMC remains an independent confirmation system. "
+                "W1 and D1 define the main market direction. "
+                "M15 and M5 must confirm the same direction. "
+                "H4 and H1 are monitoring timeframes only. "
+                "SMC remains independent and is not mandatory. "
                 "No trading order was sent."
             )
         }
