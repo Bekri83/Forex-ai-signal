@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 
-APP_VERSION = "1.12.0"
+APP_VERSION = "1.12.1"
 
 app = FastAPI(title="FOREX AI SIGNALS", version=APP_VERSION)
 
@@ -64,6 +64,7 @@ PRACTICE_VARIABLES = [
 
 # --------------------------------------------------
 # SETTINGS - ORIGINAL VALUES PRESERVED
+# INITIAL STOP LOSS REMOVED
 # --------------------------------------------------
 
 SETTINGS = {
@@ -114,7 +115,6 @@ SETTINGS = {
         "mode": "SIMULATION_ONLY",
         "maximum_positions": 3,
         "lots": [0.02, 0.03, 0.05],
-        "initial_stop_loss_pips": 50,
         "stop_adding_if_trend_reverses": True,
         "close_basket_when_net_profit_positive": True
     },
@@ -1096,20 +1096,15 @@ async def analyze_multi_timeframe_trend(symbol):
                     }
                 break
 
-    # Main direction
     w1 = results.get("W1", {}).get("trend")
     d1 = results.get("D1", {}).get("trend")
 
-    # Entry confirmation
     m15 = results.get("M15", {}).get("trend")
     m5 = results.get("M5", {}).get("trend")
 
-    # Monitoring only
     h4 = results.get("H4", {}).get("trend")
     h1 = results.get("H1", {}).get("trend")
 
-    # Only W1, D1, M15 and M5 are required for entry.
-    # H4 and H1 do not block the entry decision.
     core_timeframes = ["W1", "D1", "M15", "M5"]
 
     core_data_valid = all(
@@ -1173,22 +1168,16 @@ async def analyze_multi_timeframe_trend(symbol):
     return {
         "signal": signal,
         "reason": reason,
-
         "strategy_method": "MAIN_TREND_WITH_ENTRY_CONFIRMATION",
-
         "scan_started": scan_started,
         "scan_completed": datetime.now(timezone.utc).isoformat(),
         "scan_interval_seconds": TIMEFRAME_SCAN_DELAY,
         "scan_order": TIMEFRAMES,
-
         "successful_timeframes": successful_frames,
         "total_timeframes": len(TIMEFRAMES),
-
         "buy_timeframes": buy_count,
         "sell_timeframes": sell_count,
-
         "core_data_valid": core_data_valid,
-
         "main_market_direction": {
             "W1": w1,
             "D1": d1,
@@ -1197,7 +1186,6 @@ async def analyze_multi_timeframe_trend(symbol):
                 w1 == d1 and w1 in ("BUY", "SELL")
             )
         },
-
         "entry_confirmation": {
             "M15": m15,
             "M5": m5,
@@ -1207,13 +1195,11 @@ async def analyze_multi_timeframe_trend(symbol):
                 and main_direction in ("BUY", "SELL")
             )
         },
-
         "monitoring_timeframes": {
             "H4": h4,
             "H1": h1,
             "affect_entry_decision": False
         },
-
         "timeframes": results
     }
 
@@ -1742,8 +1728,6 @@ async def practice_strategy_endpoint(symbol: str):
         trend = await analyze_multi_timeframe_trend(symbol)
         daily = await analyze_daily_chart(symbol)
 
-        # SMC needs at least 30 closed candles.
-        # Request 32 to allow excluding the currently open candle.
         smc_candles = await get_candles(
             "DEMO",
             symbol,
